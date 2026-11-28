@@ -115,6 +115,52 @@ Open http://localhost:5173 in your browser.
 - **Connectivity**: The included deployment currently provides STUN-assisted direct connections only. Configure TURN before promising support for restrictive NATs or firewalls
 - **Topology**: Full mesh (each peer connects to all others). Practical max ~10 peers; live camera and screen sharing cap lower depending on host hardware
 
+## Deployment
+
+Production needs HTTPS, WebSockets, persistent storage for `DataDirectory` (the allow-list, admin roles, and the Data
+Protection key ring that keeps sign-ins valid across restarts), and a Discord application whose OAuth2 redirect is
+`https://<your-host>/signin-discord`. Run a single instance: rooms and the allow-list live in memory.
+
+### Azure App Service
+
+[deploy/azure-app-service](deploy/azure-app-service) runs Sendie as one Linux App Service app that serves the API, the
+SignalR hub and the built client. A hosting startup assembly adds the client hosting, with the same security headers
+as `client/nginx.conf`, so `Sendie.Server` itself is unchanged. The template creates the plan (B1 by default), the app
+with a managed identity, and a Key Vault that holds the Discord client secret as a Key Vault reference.
+
+```bash
+az group create -n <resource-group> -l <region>
+# Prompts for discordClientSecret without echoing it.
+az deployment group create -g <resource-group> -f deploy/azure-app-service/main.bicep \
+  -p appName=<globally-unique-name> discordClientId=<discord-client-id>
+bash deploy/azure-app-service/package.sh sendie.zip
+az webapp deploy -g <resource-group> -n <app-name> --src-path sendie.zip --type zip
+curl -fsS https://<app-name>.azurewebsites.net/health
+```
+
+For a custom domain, add a CNAME from it to `<app-name>.azurewebsites.net` and a TXT record `asuid.<subdomain>` with
+the template's `customDomainVerificationId` output. Then bind it with a free managed certificate:
+
+```bash
+az webapp config hostname add -g <resource-group> --webapp-name <app-name> --hostname <your-host>
+thumbprint=$(az webapp config ssl create -g <resource-group> -n <app-name> --hostname <your-host> --query thumbprint -o tsv)
+az webapp config ssl bind -g <resource-group> -n <app-name> --certificate-thumbprint "$thumbprint" --ssl-type SNI
+```
+
+Redeploy the template with `customDomain=<your-host>` so the default `*.azurewebsites.net` name serves only `/health`
+and sign-in stays on one host. A release is another `package.sh` and `az webapp deploy`; to roll back, deploy the
+previous ZIP. Back up `/home/data/sendie` before upgrades.
+
+### Containers and Kubernetes
+
+`client/Dockerfile` (nginx with the security headers) and `server/Sendie.Server/Dockerfile` build the two images.
+`deploy.sh` pushes them to Azure Container Registry and applies `k8s/` to the current kubectl context: copy
+`.env.template` to `.env`, set your hostname in `k8s/ingress.yaml`, and create `k8s/secrets.yaml` from its template
+first. Any orchestrator works if it gives the server persistent `/app/data`, routes `/api`, `/hubs`, `/signin-discord`
+and `/health` to the server on the client's hostname, and supports WebSockets.
+
+Check either deployment with `scripts/smoke.sh https://<your-host>`.
+
 ## Project Structure
 
 ```

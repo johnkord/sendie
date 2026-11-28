@@ -874,6 +874,7 @@ dataChannel.onbufferedamountlow = () => {
 
 ### Phase 5: Scale ✅ IN PROGRESS
 - [x] Kubernetes deployment (AKS)
+- [x] Azure App Service deployment
 - [ ] Multi-region deployment
 - [ ] Analytics and monitoring
 - [x] Rate limiting and abuse prevention

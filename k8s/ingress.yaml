@@ -14,10 +14,10 @@ spec:
   ingressClassName: nginx
   tls:
     - hosts:
-        - sendie.curlyquote.com
+        - sendie.example.com
       secretName: sendie-tls
   rules:
-    - host: sendie.curlyquote.com
+    - host: sendie.example.com
       http:
         paths:
           # API and SignalR routes go to server

@@ -40,6 +40,16 @@ jobs:
       - run: dotnet restore
       - run: dotnet test --no-restore --configuration Release
 
+  app-service-kit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build deploy/azure-app-service/hosting/Sendie.ClientHosting.csproj --configuration Release
+      - run: az bicep build --file deploy/azure-app-service/main.bicep --stdout > /dev/null
+
   containers:
     runs-on: ubuntu-latest
     needs: [client, server]

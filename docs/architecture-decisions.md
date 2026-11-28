@@ -90,7 +90,7 @@ builder.Services.AddDataProtection()
     .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(dataDirectory, "keys")));
 ```
 
-**Important**: The `DataDirectory` environment variable must point to persistent storage (e.g., a PersistentVolumeClaim in Kubernetes). Without this, users will be logged out every time the server restarts.
+**Important**: The `DataDirectory` environment variable must point to persistent storage (on Azure App Service, a folder under `/home/data`; on Kubernetes, a PersistentVolumeClaim). Without this, users will be logged out every time the server restarts.
 
 ### Discord OAuth Setup
 
@@ -181,9 +181,13 @@ See `docs/what-is-sendie.md` for user-facing documentation on this topic.
 
 ## Deployment
 
+### Azure App Service
+
+`deploy/azure-app-service` runs Sendie as one App Service app. See the README's Deployment section and the 2026-11-27 decision below.
+
 ### Kubernetes (AKS)
 
-Sendie is deployed to Azure Kubernetes Service with the following resources:
+The `k8s/` manifests deploy Sendie to Azure Kubernetes Service with the following resources:
 
 | Resource | File | Description |
 |----------|------|-------------|
@@ -614,6 +618,19 @@ receivers explicitly approve each incoming file unless they opt in.
 - Stored outside repo (no gitignore issues)
 - Automatically loaded in Development environment
 - Standard practice for .NET development
+
+### 2026-11-27: Support one App Service app alongside Kubernetes
+
+**Context**: The Kubernetes deployment needs an ingress controller, cert-manager and a separate nginx client container to serve one site, which is far more than a small deployment needs.
+
+**Decision**: Add `deploy/azure-app-service`: one Linux App Service app (.NET 10) serves the API, SignalR and the built client. A hosting startup assembly adds the client hosting and security headers, so `Sendie.Server` is unchanged. TLS uses a free managed certificate, the Discord client secret is a Key Vault reference resolved by the app's managed identity, `DataDirectory` lives under `/home/data`, and releases are run-from-package ZIPs.
+
+**Rationale**:
+- One small plan instead of a cluster plus ingress and certificate controllers
+- Platform-managed TLS renewal and OS patching
+- Rollback by deploying the previous ZIP
+
+**Trade-offs**: The startup assembly repeats the nginx security headers, so a header change must be made in both places. Releases run by hand rather than from CI.
 
 ---
 

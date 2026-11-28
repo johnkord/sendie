@@ -137,9 +137,10 @@ Client (React/Vite) ←→ SignalR Hub ←→ Client (React/Vite)
 - Node.js 24+ (for building client)
 - Discord OAuth application
 - STUN servers; TURN is strongly recommended for reliable internet connectivity
-- TLS termination (nginx, Traefik, etc.)
+- TLS termination (nginx, Traefik, a platform such as Azure App Service, etc.)
 
 **Deployment options:**
+- Azure App Service (`deploy/azure-app-service`; see the README)
 - Kubernetes (included manifests target AKS and require customization)
 - Any container orchestrator that can provide TLS, persistent `/app/data`, and WebSocket proxying
 

@@ -2,7 +2,7 @@
 #
 # scripts/smoke.sh — HTTP smoke tests against a running Sendie deployment.
 #
-# Usage: scripts/smoke.sh https://sendie.curlyquote.com
+# Usage: scripts/smoke.sh https://sendie.example.com
 #
 # Runs every check from §8.2 of docs/security-remediation-plan.md that does
 # NOT require a real browser, real Discord OAuth, or two browser profiles
