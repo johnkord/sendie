@@ -555,8 +555,8 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
 
   const handleSignalingReconnecting = useCallback((error: Error | null) => {
     console.warn('Signaling connection interrupted:', error);
+    multiPeerFileTransferService.interruptTransfers();
     multiPeerWebRTCService.closeAllConnections();
-    multiPeerFileTransferService.resetRoom();
     peersReceivedBroadcastRef.current.clear();
     setConnection({ status: 'connecting', error: null });
   }, [setConnection]);
