@@ -19,15 +19,15 @@ public interface IAllowListService
     /// <summary>
     /// Add a user to the allow-list. Only admins can perform this action.
     /// </summary>
-    /// <returns>True if user was added, false if already exists or operation failed.</returns>
-    bool AddUser(string discordUserId, string addedByAdminId);
+    /// <returns>Changed only after the runtime grant has been persisted.</returns>
+    AllowListChange AddUser(string discordUserId, string addedByAdminId);
 
     /// <summary>
     /// Remove a user from the allow-list. Only admins can perform this action.
-    /// Admins cannot be removed.
+    /// Configuration grants (including admins) cannot be removed.
     /// </summary>
-    /// <returns>True if user was removed, false if not found or cannot be removed.</returns>
-    bool RemoveUser(string discordUserId, string removedByAdminId);
+    /// <returns>Changed only after the runtime grant's removal has been persisted.</returns>
+    AllowListChange RemoveUser(string discordUserId, string removedByAdminId);
 
     /// <summary>
     /// Get all users on the allow-list.
@@ -43,8 +43,20 @@ public interface IAllowListService
 /// <summary>
 /// Represents a user on the allow-list.
 /// </summary>
-public record AllowedUser(
+public sealed record AllowedUser(
     string DiscordUserId,
     DateTime AddedAt,
-    string AddedByAdminId
+    string AddedByAdminId,
+    bool CanRemove
 );
+
+public enum AllowListChange
+{
+    Changed,
+    AlreadyAllowed,
+    NotFound,
+    ConfigurationManaged,
+    InvalidDiscordId,
+    Forbidden,
+    PersistenceFailed
+}

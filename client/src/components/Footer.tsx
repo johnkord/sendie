@@ -15,10 +15,8 @@ export default function Footer() {
             Source Code
           </a>
           <span className="text-slate-700">•</span>
-          <span className="inline-flex items-center gap-1">
-            Discord ID of maintainer:{' '}
-            <span className="text-purple-400">curlyquote</span>
-          </span>
+          <a href="https://github.com/johnkord/sendie/security/advisories/new" target="_blank"
+            rel="noopener noreferrer" className="hover:text-slate-300">Report a security issue privately</a>
         </div>
         <div className="text-xs text-slate-600">
           Built with{' '}
@@ -32,14 +30,13 @@ export default function Footer() {
           </a>
           {' '}and{' '}
           <a
-            href="https://en.wikipedia.org/wiki/Datagram_Transport_Layer_Security"
+            href="https://www.rfc-editor.org/rfc/rfc10024.html"
             target="_blank"
             rel="noopener noreferrer"
             className="text-slate-500 hover:text-slate-300 underline underline-offset-2"
           >
-            DTLS
+            hybrid post-quantum key agreement
           </a>
-          {' '}encryption
         </div>
       </div>
     </footer>

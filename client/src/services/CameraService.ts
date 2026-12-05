@@ -1,4 +1,5 @@
 import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
+import { PendingCapture } from './PendingCapture';
 import { useAppStore } from '../stores/appStore';
 import type { DataChannelMessage } from '../types';
 
@@ -27,6 +28,7 @@ export type CameraEvents = {
 
 class CameraService {
   private events: Partial<CameraEvents> = {};
+  private readonly capture = new PendingCapture();
   private localStream: MediaStream | null = null;
   // Per-peer remote video tracks. The page renders these via <video>
   // elements bound through getRemoteStream(peerId).
@@ -38,40 +40,13 @@ class CameraService {
   private active = false;
 
   constructor() {
-    // Buffer of incoming video streams whose owner has not yet announced
-    // (via camera-state) which one is the camera. The announcement can
-    // arrive AFTER ontrack on a slow data channel; without a buffer we
-    // would either drop the camera or claim a screen-share track by
-    // mistake. Symmetric to the same pattern in ScreenShareService.
-    const ANNOUNCE_BUFFER_TTL_MS = 5_000;
-    const pendingByPeer: Map<string, Map<string, MediaStream>> = new Map();
-    const sweepPending = (peerId: string, streamId: string) => {
-      setTimeout(() => {
-        pendingByPeer.get(peerId)?.delete(streamId);
-      }, ANNOUNCE_BUFFER_TTL_MS);
-    };
-
-    multiPeerWebRTCService.on('onTrack', (peerId, stream, kind) => {
-      if (kind !== 'video') return;
-      const peer = useAppStore.getState().peers.get(peerId);
-      const announcedCamera = peer?.cameraState?.streamId;
-      const announcedScreen = peer?.screenState?.streamId;
-      // Disambiguate against an already-known screen stream.
-      if (announcedScreen && stream.id === announcedScreen) return;
-      if (announcedCamera && stream.id === announcedCamera) {
-        this.remoteStreamsByPeer.set(peerId, stream);
-        for (const cb of this.streamSubscribers) cb(peerId);
-        return;
-      }
-      // Unknown stream: buffer briefly. Either a camera-state will land
-      // and claim it, or a screen-state will land in ScreenShareService
-      // and the buffer will time out harmlessly.
-      if (!pendingByPeer.has(peerId)) pendingByPeer.set(peerId, new Map());
-      pendingByPeer.get(peerId)!.set(stream.id, stream);
-      sweepPending(peerId, stream.id);
+    multiPeerWebRTCService.on('onTrack', (peerId, stream, _kind, source) => {
+      if (source !== 'camera') return;
+      // This stream belongs to the pinned camera transceiver even across device changes.
+      this.remoteStreamsByPeer.set(peerId, stream);
+      for (const cb of this.streamSubscribers) cb(peerId);
     });
     multiPeerWebRTCService.on('onPeerDisconnected', (peerId) => {
-      pendingByPeer.delete(peerId);
       this.remoteStreamsByPeer.delete(peerId);
       for (const cb of this.streamSubscribers) cb(peerId);
     });
@@ -83,20 +58,7 @@ class CameraService {
         useAppStore.getState().updatePeer(peerId, {
           cameraState: { sharing: msg.sharing, streamId: msg.streamId },
         });
-        if (msg.sharing && msg.streamId) {
-          // Promote a buffered stream that matches the announcement.
-          const pending = pendingByPeer.get(peerId)?.get(msg.streamId);
-          if (pending) {
-            this.remoteStreamsByPeer.set(peerId, pending);
-            pendingByPeer.get(peerId)!.delete(msg.streamId);
-            for (const cb of this.streamSubscribers) cb(peerId);
-          }
-        }
-        if (!msg.sharing) {
-          if (this.remoteStreamsByPeer.delete(peerId)) {
-            for (const cb of this.streamSubscribers) cb(peerId);
-          }
-        }
+        for (const cb of this.streamSubscribers) cb(peerId);
       } catch {
         // not for us
       }
@@ -223,6 +185,8 @@ class CameraService {
       this.events.onError?.(err);
       throw err;
     }
+    const request = this.capture.begin();
+    if (!request) return;
     try {
       // ideal vs exact: ideal is a non-binding preference (browser will
       // pick the closest available device if the named one is gone),
@@ -238,16 +202,21 @@ class CameraService {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: videoConstraints,
       });
+      request.take(stream);
+      const [track] = stream.getVideoTracks();
+      if (stream.getTracks().length !== 1 || !track || track.readyState === 'ended')
+        throw new Error('The camera did not return a single live video track.');
+      multiPeerWebRTCService.addLocalTrack(track, stream, 'camera');
+      request.commit();
       this.localStream = stream;
-      for (const track of stream.getVideoTracks()) {
-        multiPeerWebRTCService.addLocalTrack(track, stream);
-      }
       this.active = true;
       this.events.onStarted?.();
       this.broadcastState();
     } catch (err) {
       this.events.onError?.(err as Error);
       throw err;
+    } finally {
+      request.discard();
     }
   }
 
@@ -267,6 +236,9 @@ class CameraService {
       // Caller stores the deviceId in localStorage already.
       return;
     }
+    const originalStream = this.localStream;
+    const request = this.capture.begin();
+    if (!request) throw new Error('A camera change is already in progress.');
     try {
       const newStream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -276,50 +248,32 @@ class CameraService {
           frameRate: { ideal: 30, max: 30 },
         },
       });
+      request.take(newStream);
       const newTrack = newStream.getVideoTracks()[0];
-      if (!newTrack) {
-        for (const t of newStream.getTracks()) t.stop();
-        throw new Error('Switch returned no video track');
-      }
+      if (!originalStream || newStream.getTracks().length !== 1 || !newTrack || newTrack.readyState === 'ended')
+        throw new Error('The replacement camera did not return a single live video track.');
 
       // Stop the old tracks but keep the same MediaStream object so
       // self-preview and remote-stream id continuity hold; receivers
       // that match on streamId would otherwise lose us.
-      const oldTracks = this.localStream?.getVideoTracks() ?? [];
-      const oldStream = this.localStream;
+      const oldTracks = originalStream.getVideoTracks();
 
       // Try to replaceTrack on every peer's sender for a seamless swap
       // (no SDP renegotiation, no track-id change at the receiver).
-      const replaced = multiPeerWebRTCService.replaceLocalVideoTrack?.(newTrack);
-
-      if (!replaced) {
-        // Fallback path: remove old, add new. Triggers renegotiation.
-        for (const t of oldTracks) {
-          multiPeerWebRTCService.removeLocalTrack(t);
-        }
-        multiPeerWebRTCService.addLocalTrack(newTrack, oldStream ?? newStream);
-      }
+      await multiPeerWebRTCService.replaceCamera(oldTracks[0], newTrack);
 
       // Splice tracks into the existing local MediaStream so the
       // <video srcObject> binding doesn't blink.
-      if (oldStream) {
-        for (const t of oldTracks) {
-          oldStream.removeTrack(t);
-          t.stop();
-        }
-        oldStream.addTrack(newTrack);
-        // Discard the wrapper stream, we only wanted its track.
-        for (const t of newStream.getTracks()) {
-          if (t !== newTrack) t.stop();
-        }
-      } else {
-        this.localStream = newStream;
-      }
+      request.commit();
+      for (const t of oldTracks) { originalStream.removeTrack(t); t.stop(); }
+      originalStream.addTrack(newTrack);
       // Stream id may have changed if we swapped streams; re-broadcast.
       this.broadcastState();
     } catch (err) {
       this.events.onError?.(err as Error);
       throw err;
+    } finally {
+      request.discard();
     }
   }
 
@@ -327,6 +281,7 @@ class CameraService {
    * Stop sharing video and release the camera.
    */
   async stop(): Promise<void> {
+    this.capture.cancel();
     if (!this.active) return;
     if (this.localStream) {
       for (const track of this.localStream.getVideoTracks()) {

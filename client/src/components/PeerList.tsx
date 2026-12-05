@@ -16,6 +16,19 @@ const statusConfig: Record<PeerConnectionState['status'], { color: string; icon:
   failed: { color: 'text-red-400', icon: '✕', label: 'Failed' },
 };
 
+function PeerVerification({ peer }: { peer: PeerConnectionState }) {
+  if (peer.verification === 'failed') return <p role="alert" className="text-xs text-red-300">{peer.error || 'Room authentication failed. Ask the host for a current invite.'}</p>;
+  if (!peer.dataChannelOpen || peer.verification !== 'verified') return <p className="text-xs text-slate-400">Waiting for the host and a protected connection…</p>;
+  return <>
+    <p className="text-xs text-emerald-300" data-testid="peer-confirmed">Encrypted · joined by invite</p>
+    {peer.safetyCode && <details className="text-xs text-slate-400">
+      <summary className="cursor-pointer">Compare safety code (optional)</summary>
+      <p>To check a particular person, compare this same code over a separate trusted conversation.</p>
+      <code className="select-all break-all">{peer.safetyCode.match(/.{8}/g)?.join(' ')}</code>
+    </details>}
+  </>;
+}
+
 export function PeerList({ peers, localFriendlyName, onRemovePeer, onKickPeer, isHost, hostConnectionId }: PeerListProps) {
   const peerArray = Array.from(peers.entries());
   
@@ -59,6 +72,7 @@ export function PeerList({ peers, localFriendlyName, onRemovePeer, onKickPeer, i
           return (
             <div
               key={peerId}
+              data-testid="peer-verification"
               className="flex items-start justify-between gap-2 p-2.5 bg-slate-800/40 rounded-lg border border-slate-700/30"
             >
               {/* Body: name on its own line so a long hyphenated friendly
@@ -91,21 +105,8 @@ export function PeerList({ peers, localFriendlyName, onRemovePeer, onKickPeer, i
                   </div>
                   <p className={`text-xs ${config.color}`}>
                     {config.label}
-                    {state.dataChannelOpen && ' · Ready'}
                   </p>
-                  {/* SAS code on its own row so it doesn't fight with the
-                      name for horizontal space. The code is for one-time
-                      verification at session start; it doesn't need to be
-                      eye-level for the rest of the call. */}
-                  {state.sasCode && state.status === 'connected' && (
-                    <div
-                      className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 bg-purple-500/10 rounded border border-purple-500/20 cursor-help group relative"
-                      title="Security code. Both of you should see the same code. Compare out-of-band before sharing sensitive files."
-                    >
-                      <span className="text-[10px] text-slate-400">🔐</span>
-                      <span className="text-[11px] text-purple-300 font-mono break-all">{state.sasCode}</span>
-                    </div>
-                  )}
+                  <PeerVerification peer={state}/>
                 </div>
               </div>
 

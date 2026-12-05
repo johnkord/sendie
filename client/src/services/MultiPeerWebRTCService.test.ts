@@ -3,7 +3,8 @@ import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
 
 // Stub the signaling service so we don't try to dial a real SignalR hub.
 // Each test re-mocks the relevant outbound method.
-vi.mock('./SignalingService', () => ({
+vi.mock('./SignalingService', async importOriginal => ({
+  ...await importOriginal<typeof import('./SignalingService')>(),
   signalingService: {
     sendOfferTo: vi.fn().mockResolvedValue(undefined),
     sendAnswerTo: vi.fn().mockResolvedValue(undefined),
@@ -27,13 +28,21 @@ function sdpWithFingerprint(fp: string): string {
   ].join('\r\n');
 }
 
-const FP_GENUINE = 'AB:CD:EF:01:23:45';
-const FP_ATTACKER = 'AA:AA:AA:AA:AA:AA';
+const FP_GENUINE = Array(32).fill('AB').join(':');
+const FP_ATTACKER = Array(32).fill('CC').join(':');
 
 describe('MultiPeerWebRTCService perfect-negotiation', () => {
   beforeEach(async () => {
     multiPeerWebRTCService.closeAllConnections();
-    await multiPeerWebRTCService.initialize();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('[]')));
+    vi.stubGlobal('Worker', class { terminate() {} });
+    vi.stubGlobal('RTCRtpScriptTransform', class {});
+    await multiPeerWebRTCService.initialize('test-room');
+    multiPeerWebRTCService.setLocalConnectionId('local');
+    multiPeerWebRTCService.setRoomAuthority(
+      { pin: 'a'.repeat(64), certificate: new Uint8Array(1), privateKey: new Uint8Array(1) },
+      { hostPin: 'b'.repeat(64), bearer: 'A'.repeat(43), admission: 'k'.repeat(22) }, false, 'remote-host', false,
+    );
   });
 
   it('assigns polite-peer role by lexicographic comparison of connection IDs', () => {
@@ -43,6 +52,23 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
     // We don't have a public getter for `polite`, but glare behavior
     // exercises it. See the glare test below.
     expect(multiPeerWebRTCService.isPeerConnected('zzz')).toBe(false);
+  });
+  it('keeps admissions paused for a stalled kick and refuses a reply after the host lifecycle changes', () => {
+    const host = { pin: 'a'.repeat(64), certificate: new Uint8Array(1), privateKey: new Uint8Array(1) };
+    const invite = { hostPin: host.pin, admission: 'k'.repeat(22), bearer: 'A'.repeat(43) };
+    multiPeerWebRTCService.setLocalConnectionId('host');
+    multiPeerWebRTCService.setRoomAuthority(host, invite, true, 'host', false);
+    const updated = vi.fn();
+    const off = multiPeerWebRTCService.on('onInviteUpdated', updated);
+    try {
+      const complete = multiPeerWebRTCService.beginKick('departing');
+      expect(() => multiPeerWebRTCService.beginKick('different')).toThrow('pending');
+      expect(() => complete(invite.admission)).toThrow('not confirmed');
+      expect(updated).not.toHaveBeenCalled();
+      multiPeerWebRTCService.resetRoom();
+      expect(() => complete('n'.repeat(22))).toThrow('not confirmed');
+      expect(updated).not.toHaveBeenCalled();
+    } finally { off(); }
   });
 
   it('checkFingerprintInvariant fires onFingerprintInvariantViolated when remote SDP fingerprint changes after pin', async () => {

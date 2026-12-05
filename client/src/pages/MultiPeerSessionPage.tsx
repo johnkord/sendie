@@ -1,12 +1,10 @@
-import { useEffect, useCallback, useRef } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { useAppStore } from '../stores/appStore';
+import { roomAllowsFileSender, useAppStore } from '../stores/appStore';
 import { 
   signalingService, 
   multiPeerWebRTCService, 
-  cryptoService, 
   multiPeerFileTransferService,
-  verificationService,
   voiceService,
   cameraService,
   screenShareService,
@@ -30,10 +28,11 @@ import {
   ChatPanel,
   Footer 
 } from '../components';
-import type { KeyPair } from '../types';
 import { diffPeerRoster } from '../services/roomReconciliation';
+import { forgetHost, hostIdentity, invitePath, type RoomInvite } from '../services/roomInvite';
+import { createRoomCredential, type RoomCredential } from '../services/roomCredential';
 
-export default function MultiPeerSessionPage() {
+export default function MultiPeerSessionPage({ initialInvite }: { initialInvite: RoomInvite }) {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
   
@@ -44,7 +43,6 @@ export default function MultiPeerSessionPage() {
     addPeer,
     updatePeer,
     removePeer,
-    clearPeers,
     transfers, 
     addTransfer, 
     updateTransfer,
@@ -52,29 +50,49 @@ export default function MultiPeerSessionPage() {
     broadcastMode,
     autoReceive,
     removeQueuedFile,
-    clearQueuedFiles,
     clearOneTimeQueuedFiles,
     clearBroadcastFiles,
     setBroadcastMode,
     setAutoReceive,
   } = useAppStore();
   
-  const keyPairRef = useRef<KeyPair | null>(null);
-  const localKeyJwkRef = useRef<string | null>(null);
-  const localConnectionIdRef = useRef<string | null>(null);
   const roomLifecycleRef = useRef<symbol | null>(null);
   const initializedRef = useRef(false);
   // Track which peers have already received broadcast files
   const peersReceivedBroadcastRef = useRef<Set<string>>(new Set());
-  // Phase 6.1 (audit C4): the join secret is in the URL fragment, captured
-  // once on mount. We keep it in a ref so SessionLink can format the
-  // shareable URL consistently and so any reconnect uses the same secret.
-  const sessionSecretRef = useRef<string | null>(null);
-  if (sessionSecretRef.current === null) {
-    const hash = typeof window !== 'undefined' ? window.location.hash : '';
-    const m = hash.match(/[#&]k=([A-Za-z0-9_-]+)/);
-    sessionSecretRef.current = m ? m[1] : '';
-  }
+  const [invite, setInvite] = useState<RoomInvite | null>(initialInvite);
+  const inviteRef = useRef(initialInvite);
+  const identityRef = useRef<RoomCredential | null>(null);
+  const [rotationNotice, setRotationNotice] = useState('');
+  const expiryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const endRoomLocally = useCallback(() => {
+    roomLifecycleRef.current = null;
+    clearTimeout(expiryTimer.current);
+    multiPeerFileTransferService.resetRoom();
+    multiPeerWebRTCService.resetRoom();
+    voiceService.reset(); cameraService.reset(); screenShareService.reset();
+    watchPartyService.reset(); chatService.reset();
+    if (sessionId) forgetHost(sessionId);
+    identityRef.current?.privateKey.fill(0);
+    identityRef.current = null;
+    setInvite(null);
+    useAppStore.getState().resetConnection();
+    // The hub runs LeaveSession on disconnect. Revocation never waits for its reply.
+    void signalingService.disconnect().catch(error => console.warn('Could not finish disconnecting from signaling:', error));
+  }, [sessionId]);
+  const setRoomExpiry = useCallback((iso: string) => {
+    const life = roomLifecycleRef.current;
+    clearTimeout(expiryTimer.current);
+    const end = Date.parse(iso);
+    const stop = () => {
+      if (!life || roomLifecycleRef.current !== life) return;
+      endRoomLocally();
+      setConnection({ sessionId: null, status: 'error', error: 'This room has expired. Create a new room to continue.' });
+    };
+    if (!Number.isFinite(end) || end <= Date.now()) { stop(); return; }
+    // No current Sendie room lasts more than 24h; never overflow a platform timeout.
+    expiryTimer.current = setTimeout(stop, Math.min(end - Date.now(), 24 * 60 * 60 * 1000));
+  }, [endRoomLocally, setConnection]);
 
   // Set up incoming-file accept policy on mount.
   // Default: prompt the user per file; per-peer "accept all" is held in the service.
@@ -96,10 +114,12 @@ export default function MultiPeerSessionPage() {
       );
       return accept;
     });
-    multiPeerFileTransferService.setHostOnlySendingProviders(
-      () => useAppStore.getState().connection.isHostOnlySending,
-      () => useAppStore.getState().connection.hostConnectionId,
-    );
+    const unsubscribePolicy = useAppStore.subscribe(({ connection: next }, { connection: old }) => {
+      if (next.isHostOnlySending && (!old.isHostOnlySending || next.hostConnectionId !== old.hostConnectionId)) {
+        multiPeerFileTransferService.enforceSendingPolicy();
+        watchPartyService.enforceSendingPolicy();
+      }
+    });
     watchPartyService.setAcceptIncomingMedia(async (peerId, fileName, fileSize) => {
       const peer = useAppStore.getState().peers.get(peerId);
       const friendly = peer?.friendlyName ?? `Peer ${peerId.substring(0, 8)}`;
@@ -111,6 +131,7 @@ export default function MultiPeerSessionPage() {
       );
     });
     return () => {
+      unsubscribePolicy();
       multiPeerFileTransferService.resetAcceptances();
       watchPartyService.resetAcceptIncomingMedia();
     };
@@ -121,8 +142,11 @@ export default function MultiPeerSessionPage() {
     if (!sessionId || initializedRef.current) return;
     initializedRef.current = true;
     const roomLifecycle = Symbol(sessionId);
+    const previousBroadcasts = peersReceivedBroadcastRef.current;
     roomLifecycleRef.current = roomLifecycle;
     let disposed = false;
+    const active = () => !disposed && roomLifecycleRef.current === roomLifecycle;
+    let guestIdentity: RoomCredential | null = null;
     const webRtcUnsubscribers: Array<() => void> = [];
     const trackWebRtcSubscription = (unsubscribe: () => void) => {
       if (disposed) {
@@ -136,24 +160,16 @@ export default function MultiPeerSessionPage() {
       try {
         setConnection({ status: 'connecting', sessionId });
 
-        // Generate key pair for identity verification
-        const keyPair = await cryptoService.generateKeyPair();
-        if (disposed) return;
-        const localKeyJwk = await cryptoService.exportPublicKey(keyPair.publicKey);
-        if (disposed) return;
-
-        // Generate our friendly name from our public key
-        const localFriendlyName = await cryptoService.generateFriendlyName(localKeyJwk);
-        if (disposed) return;
-        keyPairRef.current = keyPair;
-        localKeyJwkRef.current = localKeyJwk;
-        setConnection({ localFriendlyName });
-
-        // Initialize services
-        await multiPeerWebRTCService.initialize();
-        if (disposed) return;
+        if (!('RTCRtpScriptTransform' in globalThis) || !crypto.subtle)
+          throw new Error('This browser cannot protect room data and media. Use a supported current browser.');
+        await multiPeerWebRTCService.initialize(sessionId);
+        if (!active()) return;
+        const creatorIdentity = hostIdentity(sessionId, inviteRef.current);
+        const identity = creatorIdentity ?? (guestIdentity = await createRoomCredential());
+        if (!active()) { guestIdentity?.privateKey.fill(0); return; }
+        identityRef.current = identity;
         await signalingService.connect();
-        if (disposed) {
+        if (!active()) {
           // A newer room lifecycle may now own the shared signaling service.
           // Disconnect only when no replacement lifecycle exists.
           if (roomLifecycleRef.current === null) {
@@ -162,22 +178,25 @@ export default function MultiPeerSessionPage() {
           return;
         }
 
-        // Setup signaling event handlers
-        signalingService.on('onPeerJoined', handlePeerJoined);
+        // Hub events may arrive before the join result assigns the local connection ID.
+        let releaseAdmission: () => void = () => {};
+        const admission = new Promise<void>(resolve => { releaseAdmission = resolve; });
+        trackWebRtcSubscription(releaseAdmission);
+        const afterAdmission = <Args extends unknown[]>(handler: (...args: Args) => void | Promise<void>) =>
+          (...args: Args) => { void admission.then(() => {
+            if (!disposed && roomLifecycleRef.current === roomLifecycle) return handler(...args);
+          }).catch(() => { if (!disposed) setConnection({ status: 'error', error: 'Peer negotiation failed. Rejoin this room.' }); }); };
+        signalingService.on('onPeerJoined', afterAdmission(handlePeerJoined));
         signalingService.on('onPeerLeft', handlePeerLeft);
-        signalingService.on('onOffer', handleOffer);
-        signalingService.on('onAnswer', handleAnswer);
-        signalingService.on('onIceCandidate', handleIceCandidate);
-        // Note: onPublicKey is intentionally not registered. Phase 2 moved
-        // identity verification to the data channel so the SAS is bound to
-        // the DTLS endpoints — the signaling-server-mediated public key
-        // exchange would only weaken that guarantee.
+        signalingService.on('onOffer', afterAdmission(handleOffer));
+        signalingService.on('onAnswer', afterAdmission(handleAnswer));
+        signalingService.on('onIceCandidate', afterAdmission(handleIceCandidate));
         signalingService.on('onSessionLocked', handleSessionLocked);
         signalingService.on('onSessionUnlocked', handleSessionUnlocked);
         signalingService.on('onKicked', handleKicked);
         signalingService.on('onHostOnlySendingEnabled', handleHostOnlySendingEnabled);
         signalingService.on('onHostOnlySendingDisabled', handleHostOnlySendingDisabled);
-        signalingService.on('onHostConnectionChanged', handleHostConnectionChanged);
+        signalingService.on('onHostConnectionChanged', afterAdmission(handleHostConnectionChanged));
         signalingService.on('onReconnecting', handleSignalingReconnecting);
         signalingService.on('onReconnected', () => {
           void handleSignalingReconnected(roomLifecycle);
@@ -190,37 +209,16 @@ export default function MultiPeerSessionPage() {
         trackWebRtcSubscription(multiPeerWebRTCService.on('onDataChannelOpen', handleDataChannelOpen));
         trackWebRtcSubscription(multiPeerWebRTCService.on('onDataChannelClose', handleDataChannelClose));
 
-        // Phase 2 verification result handler: peers transition to verified
-        // (showing the bound SAS) or failed (channel was closed by the
-        // verification service; surface the warning to the user).
-        //
-        // We also dispatch queued/broadcast files HERE rather than from the
-        // data-channel-open handler. The receiver's initializeIncomingTransfer
-        // rejects files from unverified peers, so sending on open would cause
-        // every queued/broadcast file to land as "Cancelled" until the SAS
-        // verification finished. Waiting for verified state means the receive
-        // path will accept the file-start.
-        verificationService.on('onVerificationComplete', async (result) => {
-          if (result.status !== 'verified') {
-            updatePeer(result.peerId, {
-              verification: 'failed',
-              status: 'failed',
-            });
-            console.error(`Peer ${result.peerId} verification failed: ${result.reason}`);
-            return;
-          }
-
-          const friendlyName = await cryptoService.generateFriendlyName(result.remoteJwk);
-          updatePeer(result.peerId, {
-            verification: 'verified',
-            sasCode: result.sasCode,
-            publicKeyJwk: result.remoteJwk,
-            friendlyName,
-          });
-
-          // Dispatch any queued/broadcast files to this newly-verified peer.
-          await dispatchPendingFilesToPeer(result.peerId);
-        });
+        trackWebRtcSubscription(multiPeerWebRTCService.on('onInviteUpdated', updated => {
+          if (!active()) return;
+          inviteRef.current = updated;
+          setInvite(updated);
+          window.history.replaceState(window.history.state, '', invitePath(sessionId, updated));
+        }));
+        trackWebRtcSubscription(multiPeerWebRTCService.on('onError', (id, error) => {
+          updatePeer(id, { status: 'failed', verification: 'failed', dataChannelOpen: false,
+            safetyCode: null, error: error.message });
+        }));
 
         // Setup file transfer event handlers
         multiPeerFileTransferService.on('onTransferStart', (transfer) => addTransfer(transfer));
@@ -251,8 +249,8 @@ export default function MultiPeerSessionPage() {
         });
 
         // Join the session
-        const result = await signalingService.joinSession(sessionId, sessionSecretRef.current);
-        if (disposed) return;
+        const result = await signalingService.joinSession(sessionId, inviteRef.current.admission);
+        if (!active()) return;
         
         if (!result.success) {
           // Check for rate limit error
@@ -278,47 +276,41 @@ export default function MultiPeerSessionPage() {
           return;
         }
 
-        setConnection({ 
-          status: 'waiting-for-peer', 
-          isInitiator: result.isInitiator ?? false,
-          isHost: result.isHost ?? false,
-          hostConnectionId: result.hostConnectionId ?? null,
-          maxPeers: result.maxPeers ?? useAppStore.getState().connection.maxPeers,
-          isLocked: result.isLocked ?? false,
-          isHostOnlySending: result.isHostOnlySending ?? false,
-        });
-
         // PoC: tell the WebRTC service our own connection ID so it can
         // assign polite-peer roles deterministically. Must happen before
         // any peer connections are created.
         const localConnId = signalingService.getLocalConnectionId();
         if (localConnId) {
-          localConnectionIdRef.current = localConnId;
+          if (result.isHost !== !!creatorIdentity || result.isHost !== (result.hostConnectionId === localConnId)) {
+            await signalingService.disconnect();
+            throw new Error('The original host tab must stay open. Ask the host to create a new room.');
+          }
           multiPeerWebRTCService.setLocalConnectionId(localConnId);
-        }
-
-        // PoC: bound-SAS invariant. If a renegotiation arrives with a
-        // different DTLS fingerprint, tear down with a destructive warning.
-        trackWebRtcSubscription(
-          multiPeerWebRTCService.on('onFingerprintInvariantViolated', (peerId, expected, got) => {
-            console.error(`MITM detected on ${peerId}: fingerprint changed from ${expected} to ${got}`);
-            updatePeer(peerId, { verification: 'failed', status: 'failed' });
-          }),
-        );
+          multiPeerWebRTCService.setRoomAuthority(identity, inviteRef.current, !!creatorIdentity,
+            result.hostConnectionId, result.isLocked);
+          setConnection({ localFriendlyName: `Peer ${localConnId.slice(0, 8)}` });
+        } else throw new Error('Cannot establish this room’s local connection identity.');
+        setConnection({ status: 'waiting-for-peer', isInitiator: result.isInitiator, isHost: result.isHost,
+          hostConnectionId: result.hostConnectionId, maxPeers: result.maxPeers, isLocked: result.isLocked,
+          isHostOnlySending: result.isHostOnlySending });
+        setRoomExpiry(result.absoluteExpiresAt);
+        if (roomLifecycleRef.current !== roomLifecycle) return;
+        releaseAdmission();
 
         // If there are existing peers, initiate connections to each
         if (result.existingPeers && result.existingPeers.length > 0) {
           for (const peerId of result.existingPeers) {
-            if (disposed) return;
+            if (!active()) return;
             console.log('Connecting to existing peer:', peerId);
             addPeer(peerId, { status: 'connecting' });
-            await multiPeerWebRTCService.connectToPeer(peerId);
-            if (disposed) return;
+            if (creatorIdentity || peerId === result.hostConnectionId)
+              await multiPeerWebRTCService.connectToPeer(peerId);
+            if (!active()) return;
           }
           updateConnectionStatus();
         }
       } catch (error) {
-        if (disposed) return;
+        if (!active()) return;
         console.error('Initialization error:', error);
         
         // Check for rate limit error
@@ -346,6 +338,7 @@ export default function MultiPeerSessionPage() {
     return () => {
       // Cleanup
       disposed = true;
+      clearTimeout(expiryTimer.current);
       initializedRef.current = false;
       if (roomLifecycleRef.current === roomLifecycle) {
         roomLifecycleRef.current = null;
@@ -365,19 +358,22 @@ export default function MultiPeerSessionPage() {
       signalingService.off('onReconnected');
       signalingService.off('onClosed');
       for (const unsubscribe of webRtcUnsubscribers) unsubscribe();
-      verificationService.off('onVerificationComplete');
       multiPeerFileTransferService.off('onTransferStart');
       multiPeerFileTransferService.off('onTransferProgress');
       multiPeerFileTransferService.off('onTransferComplete');
       multiPeerFileTransferService.off('onTransferError');
-      verificationService.reset();
+      multiPeerFileTransferService.resetRoom();
       voiceService.reset();
       cameraService.reset();
       screenShareService.reset();
       watchPartyService.reset();
       chatService.reset();
-      multiPeerWebRTCService.closeAllConnections();
-      clearPeers();
+      multiPeerWebRTCService.resetRoom();
+      guestIdentity?.privateKey.fill(0);
+      identityRef.current = null;
+      if (window.location.pathname !== `/v3/s/${sessionId}`) forgetHost(sessionId);
+      useAppStore.getState().resetConnection();
+      previousBroadcasts.clear();
       signalingService.disconnect();
     };
     // This effect owns one room lifetime. Re-running it when callback
@@ -413,7 +409,6 @@ export default function MultiPeerSessionPage() {
   const handlePeerLeft = useCallback((peerId: string) => {
     console.log('Peer left:', peerId);
     multiPeerWebRTCService.closePeerConnection(peerId);
-    verificationService.forget(peerId);
     removePeer(peerId);
     updateConnectionStatus();
   }, [removePeer, updateConnectionStatus]);
@@ -421,17 +416,9 @@ export default function MultiPeerSessionPage() {
   const handleOffer = useCallback(async (peerId: string, sdp: string) => {
     console.log('Received offer from:', peerId);
 
-    // Read peers from getState() rather than the captured closure value.
-    // Renegotiations (e.g. voice start) re-fire onOffer for an existing
-    // peer; a stale closure of `peers` could miss that and call addPeer,
-    // which would reset verification/SAS/friendly-name. addPeer is now
-    // also idempotent for defense-in-depth.
-    if (!useAppStore.getState().peers.has(peerId)) {
-      addPeer(peerId, { status: 'connecting' });
-    }
-
+    if (!useAppStore.getState().peers.has(peerId)) return;
     await multiPeerWebRTCService.handleOffer(peerId, sdp);
-  }, [addPeer]);
+  }, []);
 
   const handleAnswer = useCallback(async (peerId: string, sdp: string) => {
     console.log('Received answer from:', peerId);
@@ -444,7 +431,8 @@ export default function MultiPeerSessionPage() {
     sdpMid: string | null, 
     sdpMLineIndex: number | null
   ) => {
-    await multiPeerWebRTCService.handleIceCandidate(peerId, candidate, sdpMid, sdpMLineIndex);
+    if (useAppStore.getState().peers.has(peerId))
+      await multiPeerWebRTCService.handleIceCandidate(peerId, candidate, sdpMid, sdpMLineIndex);
   }, []);
 
   // WebRTC Event handlers
@@ -456,43 +444,45 @@ export default function MultiPeerSessionPage() {
 
   const handlePeerDisconnected = useCallback((peerId: string) => {
     console.log('Peer disconnected:', peerId);
-    updatePeer(peerId, { status: 'disconnected', dataChannelOpen: false });
+    updatePeer(peerId, { status: 'disconnected', dataChannelOpen: false, verification: 'pending', safetyCode: null,
+      cameraState: null, voiceState: null, screenState: null });
     // Tidy up any in-flight transfers to/from this peer so the UI doesn't
     // sit on a "waiting" state forever (the per-peer send loop checks this
     // anyway via isDataChannelOpen, but the cancellation state needs to be
     // reflected in the transfer record so checkTransferComplete fires).
     multiPeerFileTransferService.handlePeerDisconnected(peerId);
-    verificationService.forget(peerId);
+    if (!multiPeerWebRTCService.hasOpenDataChannels) {
+      voiceService.reset(); cameraService.reset(); screenShareService.reset();
+    }
     updateConnectionStatus();
   }, [updatePeer, updateConnectionStatus]);
 
-  // Dispatch queued and broadcast files to a peer once verification has
-  // finished. Called from the verification-complete handler. Splitting this
-  // out of handleDataChannelOpen is what makes broadcast actually work:
-  // sending before verification finishes results in receiver rejection
-  // (Phase 2 enforces verified peers only on the receive path).
+  // The transport opens application data only after invite admission and mutual TLS.
   const dispatchPendingFilesToPeer = useCallback(async (peerId: string) => {
+    const allowed = () => roomAllowsFileSender(signalingService.getLocalConnectionId());
+    if (!allowed()) return;
     const { broadcastMode, clearOneTimeQueuedFiles, getBroadcastFiles, getOneTimeQueuedFiles } =
       useAppStore.getState();
 
     // "Is this the first verified peer in this session lifecycle?" If yes,
     // they get the one-time queued files. We answer it by checking that no
     // other open data channel currently belongs to a verified peer.
-    const otherOpenChannels = multiPeerWebRTCService.getOpenChannels().filter(id => id !== peerId);
-    const isFirstVerifiedPeer = otherOpenChannels.every(id => !verificationService.isVerified(id));
+    const isFirstVerifiedPeer = multiPeerWebRTCService.getOpenChannels().every(id => id === peerId);
+    const life = roomLifecycleRef.current;
 
     if (isFirstVerifiedPeer) {
       const oneTimeFiles = getOneTimeQueuedFiles();
       if (oneTimeFiles.length > 0) {
+        clearOneTimeQueuedFiles();
         console.log(`Sending ${oneTimeFiles.length} queued files to first verified peer: ${peerId}`);
         for (const qf of oneTimeFiles) {
+          if (!allowed() || roomLifecycleRef.current !== life || !multiPeerWebRTCService.isDataChannelOpen(peerId)) return;
           try {
             await multiPeerFileTransferService.sendFileToPeer(qf.file, peerId);
           } catch (error) {
             console.error('Failed to send queued file:', error);
           }
         }
-        clearOneTimeQueuedFiles();
       }
     }
 
@@ -504,6 +494,7 @@ export default function MultiPeerSessionPage() {
         console.log(`Sending ${broadcastFiles.length} broadcast files to peer: ${peerId}`);
         peersReceivedBroadcastRef.current.add(peerId);
         for (const qf of broadcastFiles) {
+          if (!allowed() || roomLifecycleRef.current !== life || !multiPeerWebRTCService.isDataChannelOpen(peerId)) return;
           try {
             await multiPeerFileTransferService.sendFileToPeer(qf.file, peerId);
           } catch (error) {
@@ -516,31 +507,12 @@ export default function MultiPeerSessionPage() {
 
   const handleDataChannelOpen = useCallback(async (peerId: string) => {
     console.log('Data channel opened with:', peerId);
-    updatePeer(peerId, { dataChannelOpen: true });
+    updatePeer(peerId, { dataChannelOpen: true, verification: 'verified', status: 'connected',
+      safetyCode: multiPeerWebRTCService.getSafetyCode(peerId) ?? null, error: undefined, friendlyName: `Peer ${peerId.slice(0, 8)}` });
     updateConnectionStatus();
 
-    // Phase 2: kick off bound-SAS verification immediately. File transfers are
-    // gated on verification success; if verification fails, the data channel
-    // is torn down by the verification service.
-    if (sessionId && keyPairRef.current && localKeyJwkRef.current) {
-      try {
-        await verificationService.start(
-          peerId,
-          sessionId,
-          keyPairRef.current.privateKey,
-          localKeyJwkRef.current,
-        );
-      } catch (err) {
-        console.error(`Failed to start verification with ${peerId}:`, err);
-      }
-    }
-
-    // Send queued files to new peer
-    // NOTE: actual queued/broadcast file dispatch was moved to the
-    // verification-complete handler. Sending here would arrive at the
-    // receiver before verification finished, and the receiver rejects
-    // files from unverified peers (Phase 2). See dispatchPendingFilesToPeer.
-  }, [sessionId, updatePeer, updateConnectionStatus]);
+    await dispatchPendingFilesToPeer(peerId);
+  }, [updatePeer, updateConnectionStatus, dispatchPendingFilesToPeer]);
 
   const handleDataChannelClose = useCallback((peerId: string) => {
     console.log('Data channel closed with:', peerId);
@@ -561,16 +533,9 @@ export default function MultiPeerSessionPage() {
 
   const handleKicked = useCallback(() => {
     console.log('You have been kicked from the session');
-    multiPeerWebRTCService.closeAllConnections();
-    voiceService.reset();
-    cameraService.reset();
-    screenShareService.reset();
-    watchPartyService.reset();
-    chatService.reset();
-    clearPeers();
-    signalingService.disconnect();
+    endRoomLocally();
     navigate('/', { state: { kicked: true } });
-  }, [navigate, clearPeers]);
+  }, [navigate, endRoomLocally]);
 
   const handleHostOnlySendingEnabled = useCallback(() => {
     console.log('Host-only sending enabled');
@@ -582,34 +547,41 @@ export default function MultiPeerSessionPage() {
     setConnection({ isHostOnlySending: false });
   }, [setConnection]);
 
-  const handleHostConnectionChanged = useCallback((hostConnectionId: string | null) => {
+  const handleHostConnectionChanged = useCallback((hostConnectionId: string | null, absoluteExpiresAt: string) => {
+    multiPeerWebRTCService.changeHost(hostConnectionId);
     setConnection({ hostConnectionId });
-  }, [setConnection]);
+    setRoomExpiry(absoluteExpiresAt);
+  }, [setConnection, setRoomExpiry]);
 
   const handleSignalingReconnecting = useCallback((error: Error | null) => {
     console.warn('Signaling connection interrupted:', error);
+    multiPeerWebRTCService.closeAllConnections();
+    multiPeerFileTransferService.resetRoom();
+    peersReceivedBroadcastRef.current.clear();
     setConnection({ status: 'connecting', error: null });
   }, [setConnection]);
 
   const handleSignalingReconnected = useCallback(async (roomLifecycle: symbol) => {
     if (!sessionId || roomLifecycleRef.current !== roomLifecycle) return;
     try {
-      const result = await signalingService.joinSession(sessionId, sessionSecretRef.current);
+      const result = await signalingService.joinSession(sessionId, inviteRef.current.admission);
       if (roomLifecycleRef.current !== roomLifecycle) return;
       if (!result.success) {
         throw new Error(result.error ?? 'The room no longer exists.');
       }
+      setRoomExpiry(result.absoluteExpiresAt);
+      if (roomLifecycleRef.current !== roomLifecycle) return;
 
       const localConnectionId = signalingService.getLocalConnectionId();
-      const connectionIdentityChanged = !!(
-        localConnectionIdRef.current
-        && localConnectionId
-        && localConnectionIdRef.current !== localConnectionId
-      );
       if (localConnectionId) {
-        localConnectionIdRef.current = localConnectionId;
         multiPeerWebRTCService.setLocalConnectionId(localConnectionId);
-      }
+      } else throw new Error('Could not restore the local connection identity.');
+      const credential = identityRef.current;
+      if (!credential) throw new Error('Room identity is no longer available.');
+      const creator = !!hostIdentity(sessionId, inviteRef.current);
+      if (result.isHost !== creator || result.isHost !== (result.hostConnectionId === localConnectionId))
+        throw new Error('The original host tab is no longer available. Create a new room.');
+      multiPeerWebRTCService.setRoomAuthority(credential, inviteRef.current, creator, result.hostConnectionId, result.isLocked);
       setConnection({
         status: 'connecting',
         error: null,
@@ -621,17 +593,11 @@ export default function MultiPeerSessionPage() {
         isHostOnlySending: result.isHostOnlySending ?? false,
       });
 
-      if (connectionIdentityChanged) {
-        multiPeerWebRTCService.closeAllConnections();
-        verificationService.reset();
-        clearPeers();
-      }
       const currentPeers = useAppStore.getState().peers;
       const expectedPeerIds = result.existingPeers ?? [];
       const roster = diffPeerRoster(currentPeers.keys(), expectedPeerIds);
       for (const peerId of roster.removed) {
         multiPeerWebRTCService.closePeerConnection(peerId);
-        verificationService.forget(peerId);
         removePeer(peerId);
       }
       for (const peerId of roster.added) {
@@ -639,7 +605,7 @@ export default function MultiPeerSessionPage() {
       }
       for (const peerId of expectedPeerIds) {
         if (roomLifecycleRef.current !== roomLifecycle) return;
-        if (!multiPeerWebRTCService.isDataChannelOpen(peerId)) {
+        if ((creator || peerId === result.hostConnectionId) && !multiPeerWebRTCService.isDataChannelOpen(peerId)) {
           await multiPeerWebRTCService.connectToPeer(peerId);
           if (roomLifecycleRef.current !== roomLifecycle) return;
         }
@@ -654,10 +620,12 @@ export default function MultiPeerSessionPage() {
         error: `Could not restore this room after reconnecting: ${message}`,
       });
     }
-  }, [sessionId, addPeer, removePeer, clearPeers, setConnection, updateConnectionStatus]);
+  }, [sessionId, addPeer, removePeer, setConnection, setRoomExpiry, updateConnectionStatus]);
 
   const handleSignalingClosed = useCallback((error: Error | null) => {
     console.error('Signaling connection closed:', error);
+    multiPeerWebRTCService.closeAllConnections();
+    multiPeerFileTransferService.resetRoom();
     setConnection({
       status: 'error',
       error: 'The signaling connection closed. Reload or return home to create a new room.',
@@ -671,8 +639,9 @@ export default function MultiPeerSessionPage() {
         const result = await signalingService.unlockSession();
         if (!result.success) {
           console.error('Failed to unlock session:', result.error);
-        }
+        } else multiPeerWebRTCService.setHostLock(false);
       } else {
+        multiPeerWebRTCService.setHostLock(true);
         const result = await signalingService.lockSession();
         if (!result.success) {
           console.error('Failed to lock session:', result.error);
@@ -684,14 +653,21 @@ export default function MultiPeerSessionPage() {
   }, [connection.isLocked]);
 
   const handleKickPeer = useCallback(async (peerId: string) => {
+    const life = roomLifecycleRef.current;
+    setRotationNotice('Removing the guest. New admissions are paused until the invite rotates.');
+    const timer = setTimeout(() => {
+      if (roomLifecycleRef.current === life)
+        setRotationNotice('Still waiting for the removal. New admissions are paused; create a new room if the connection does not recover.');
+    }, 10000);
     try {
-      const result = await signalingService.kickPeer(peerId);
-      if (!result.success) {
-        console.error('Failed to kick peer:', result.error);
-      }
+      const complete = multiPeerWebRTCService.beginKick(peerId);
+      const admission = await signalingService.kickPeer(peerId);
+      if (roomLifecycleRef.current !== life) return;
+      complete(admission);
+      setRotationNotice('');
     } catch (error) {
-      console.error('Failed to kick peer:', error);
-    }
+      if (roomLifecycleRef.current === life) setRotationNotice(`Revocation could not be confirmed. Create a new room. ${error instanceof Error ? error.message : ''}`);
+    } finally { clearTimeout(timer); }
   }, []);
 
   const handleToggleHostOnlySending = useCallback(async () => {
@@ -714,6 +690,10 @@ export default function MultiPeerSessionPage() {
 
   // File handling - either queue files or send immediately based on state
   const handleFilesSelected = useCallback(async (files: File[]) => {
+    if (!roomAllowsFileSender(signalingService.getLocalConnectionId())) {
+      window.alert('Only the host can send files in this session.');
+      return;
+    }
     const hasOpenChannels = multiPeerWebRTCService.hasOpenDataChannels;
     const { broadcastMode, addQueuedFile } = useAppStore.getState();
     
@@ -754,28 +734,13 @@ export default function MultiPeerSessionPage() {
     multiPeerFileTransferService.cancelTransfer(fileId);
   }, []);
 
-  const handleLeaveSession = useCallback(async () => {
-    try {
-      await signalingService.leaveSession();
-    } catch (error) {
-      // A transient signaling failure should not trap the user in the room;
-      // cleanup below still closes local P2P state deterministically.
-      console.warn('Could not notify the server before leaving:', error);
-    }
-    multiPeerWebRTCService.closeAllConnections();
-    voiceService.reset();
-    cameraService.reset();
-    screenShareService.reset();
-    watchPartyService.reset();
-    chatService.reset();
-    clearPeers();
-    clearQueuedFiles();
-    setBroadcastMode(false);
+  const handleLeaveSession = useCallback(() => {
+    endRoomLocally();
     navigate('/');
-  }, [navigate, clearPeers, clearQueuedFiles, setBroadcastMode]);
+  }, [navigate, endRoomLocally]);
 
   const handleDisconnectPeer = useCallback((peerId: string) => {
-    multiPeerWebRTCService.closePeerConnection(peerId);
+    multiPeerWebRTCService.disconnectPeer(peerId);
     removePeer(peerId);
     updateConnectionStatus();
   }, [removePeer, updateConnectionStatus]);
@@ -795,6 +760,8 @@ export default function MultiPeerSessionPage() {
   }, [autoReceive, setAutoReceive]);
 
   const connectedPeerCount = Array.from(peers.values()).filter(p => p.status === 'connected').length;
+  const confirmedPeers = Array.from(peers.values()).filter(p => p.dataChannelOpen && p.verification === 'verified');
+  const canShare = confirmedPeers.length > 0;
   const isConnected = connection.status === 'connected' || connection.status === 'partially-connected';
 
   // Phase 2: only allow sending when every open data channel is also verified.
@@ -932,8 +899,9 @@ export default function MultiPeerSessionPage() {
             )}
 
             {/* Session link: only while still seeking peers. */}
-            {(connection.status === 'waiting-for-peer' || peers.size < connection.maxPeers - 1) && sessionId && !connection.isLocked && (
-              <SessionLink sessionId={sessionId} sessionSecret={sessionSecretRef.current ?? ''} />
+            {rotationNotice && <p role="status" className="text-sm text-amber-300">{rotationNotice}</p>}
+            {!rotationNotice && (connection.status === 'waiting-for-peer' || peers.size < connection.maxPeers - 1) && sessionId && invite && !connection.isLocked && connection.status !== 'error' && (
+              <SessionLink shareUrl={window.location.origin + invitePath(sessionId, invite)} />
             )}
 
             {(peers.size > 0 || connection.localFriendlyName) && (
@@ -941,7 +909,7 @@ export default function MultiPeerSessionPage() {
                 peers={peers}
                 localFriendlyName={connection.localFriendlyName}
                 onRemovePeer={handleDisconnectPeer}
-                onKickPeer={connection.isHost ? handleKickPeer : undefined}
+                onKickPeer={connection.isHost && !rotationNotice ? handleKickPeer : undefined}
                 isHost={connection.isHost}
                 hostConnectionId={connection.hostConnectionId}
               />
@@ -955,6 +923,13 @@ export default function MultiPeerSessionPage() {
               zone at the top with empty space below. The threshold is
               the typical sidebar height. */}
           <main className="space-y-6 order-1 lg:order-2 lg:col-span-8 lg:flex lg:flex-col lg:min-h-[36rem]">
+            {peers.size > 0 && (
+              <p className="text-sm text-slate-300" aria-live="polite">
+                {canShare
+                  ? `Encrypted connections: ${confirmedPeers.map(p => p.friendlyName ?? p.peerId.slice(0, 8)).join(', ')}`
+                  : 'Waiting for the host to authenticate the invite. Nothing is shared yet.'}
+              </p>
+            )}
             {/* Live remote tiles dominate when active. */}
             {peers.size > 0 && (
               <div className="space-y-4">
@@ -1018,7 +993,7 @@ export default function MultiPeerSessionPage() {
                     need to repeat. */}
                 {connection.status === 'waiting-for-peer' && queuedFiles.length > 0 && (
                   <p className="mt-4 text-center text-sm text-slate-400">
-                    Files queued. They'll send automatically when someone joins.
+                    Files queued. They will be offered only after a guest joins by invite over an encrypted connection.
                   </p>
                 )}
               </div>
@@ -1028,7 +1003,7 @@ export default function MultiPeerSessionPage() {
                 read as one capability ("share live media"). Lives in
                 main column rather than sidebar because they are
                 actions paired with file transfer, not identity. */}
-            {peers.size > 0 && (
+            {canShare && (
               <section
                 className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-4 space-y-3"
                 aria-label="Live sharing"
@@ -1044,15 +1019,12 @@ export default function MultiPeerSessionPage() {
               </section>
             )}
 
-            {/* Watch party: synced playback for a media file each peer
-                already has locally. See
-                docs/synced-media-playback-proposal.md. */}
-            {peers.size > 0 && <WatchPartyPanel />}
+            {canShare && <WatchPartyPanel />}
 
             {/* Chat lives at the bottom of main; expanded panel is
                 tall enough to be useful without scrolling away from
                 the drop zone above. */}
-            {peers.size > 0 && <ChatPanel />}
+            {canShare && <ChatPanel />}
           </main>
         </div>
 

@@ -21,16 +21,16 @@ export interface SessionCreationResponse extends Session {
 export type PeerConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'failed';
 
 export type PeerVerificationStatus = 'pending' | 'verified' | 'failed';
+export type MediaSourceKind = 'mic' | 'camera' | 'screen' | 'screen-audio';
 
 export interface PeerConnectionState {
   peerId: string;
   status: PeerConnectionStatus;
   dataChannelOpen: boolean;
-  publicKeyJwk: string | null;
-  sasCode: string | null;
-  friendlyName: string | null;  // Human-friendly name derived from their public key
-  verification: PeerVerificationStatus;  // Phase 2 bound-SAS verification state
-  fingerprint: string | null;  // Remote DTLS fingerprint observed in SDP
+  safetyCode: string | null;
+  error?: string;
+  friendlyName: string | null;
+  verification: PeerVerificationStatus;
   // Voice PoC: state of the remote peer's outgoing audio. `null` means we
   // have not received a voice-state message from them, treat as not sharing.
   voiceState: { sharing: boolean; muted: boolean } | null;
@@ -44,20 +44,6 @@ export interface PeerConnectionState {
   // a screen tile distinctly from camera tiles.
   screenState: { sharing: boolean; streamId?: string } | null;
 }
-
-export interface PeerInfo {
-  peerId: string;
-  publicKey: CryptoKey | null;
-  verified: boolean;
-}
-
-// Signaling Message Types
-export type SignalingMessage =
-  | { type: 'offer'; sdp: RTCSessionDescriptionInit }
-  | { type: 'answer'; sdp: RTCSessionDescriptionInit }
-  | { type: 'ice-candidate'; candidate: RTCIceCandidateInit }
-  | { type: 'public-key'; key: JsonWebKey }
-  | { type: 'signature'; signature: string; challenge: string };
 
 // Transfer Types
 export interface FileMetadata {
@@ -97,23 +83,26 @@ export interface ChunkMessage {
 // Data channel message types
 export type FileStartMessage = { type: 'file-start'; fileId: string; fileName: string; fileSize: number; fileType: string; totalChunks: number };
 
-export type DataChannelMessage =
+// Browser-managed downloads cannot attest that the destination file was saved.
+export type FileDelivery = 'received' | 'persisted';
+export type FileRecipientStatus = 'offered' | 'sending' | 'awaiting-receipt' | 'declined' | 'cancelled' | 'failed' | FileDelivery;
+export interface FileTransferState extends TransferState {
+  delivery?: FileDelivery;
+  recipients?: Record<string, FileRecipientStatus>;
+}
+
+// File chunks are self-identifying binary frames, not JSON followed by bytes.
+export type FileControlMessage =
   | FileStartMessage
-  | { type: 'file-chunk'; fileId: string; chunkIndex: number }
   | { type: 'file-end'; fileId: string }
-  // Receiver-to-sender ACK. Periodic (every N chunks). Sender uses this
-  // to throttle: if it is more than M chunks ahead of the latest ACK,
-  // pause until a fresh ACK arrives. Closes the gap left by RTCDataChannel
-  // bufferedAmount, which only reflects local SCTP queue, not the
-  // receiver's downstream backlog.
   | { type: 'file-progress'; fileId: string; chunksWritten: number }
-  | { type: 'file-ack'; fileId: string; chunkIndex: number }
+  | { type: 'file-receipt'; fileId: string; chunksWritten: number; bytesWritten: number; delivery: FileDelivery }
   | { type: 'file-accept'; fileId: string }
   | { type: 'file-decline'; fileId: string }
-  | { type: 'transfer-cancel'; fileId: string }
-  // Phase 2 verification protocol over the data channel
-  | { type: 'verification-init'; nonce: string; fp: string; jwk: string }
-  | { type: 'verification-sig'; signature: string }
+  | { type: 'transfer-cancel'; fileId: string };
+
+export type DataChannelMessage =
+  | FileControlMessage
   // Voice PoC: out-of-band mute-state propagation. The mute itself is
   // track.enabled = false (instant, no renegotiation); this message tells
   // the remote UI so it can show a 🔇 indicator. Pure UX hint; the
@@ -125,8 +114,6 @@ export type DataChannelMessage =
   // video track to the sender's intent (camera vs screen) since both
   // arrive as kind=video.
   | { type: 'screen-state'; sharing: boolean; streamId?: string }
-  // Watch-party (synced media playback). See
-  // docs/synced-media-playback-proposal.md for the full design.
   // 'wp-timeline' is the heartbeat carrying the host's authoritative
   // playback state. anchorMono is the host's AudioContext.currentTime
   // (in seconds) at the moment of send, plus an optional lookahead for
@@ -209,17 +196,6 @@ export type DataChannelMessage =
   | { type: 'wp-file-ready'; sessionId: string }
   // Host explicitly ends the session for everyone.
   | { type: 'wp-end'; sessionId: string };
-
-// Crypto Types
-export interface KeyPair {
-  publicKey: CryptoKey;
-  privateKey: CryptoKey;
-}
-
-export interface VerificationResult {
-  verified: boolean;
-  sasCode: string;
-}
 
 // Connection State
 export type ConnectionStatus = 

@@ -1,8 +1,11 @@
 using System.Net;
 using System.Net.Http;
+using AspNet.Security.OAuth.Discord;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace Sendie.Server.Tests.Integration;
@@ -48,17 +51,29 @@ public class AuthRedirectTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     [Fact]
-    public async Task Login_AcceptsRelativeReturnUrl()
+    public async Task Login_ReturnsDevelopmentUsersToTheirRequestedFrontendPage()
     {
-        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions
+        using var client = _factory.CreateClient(new WebApplicationFactoryClientOptions
         {
             AllowAutoRedirect = false,
         });
 
-        // Relative path should be accepted (carried through the OAuth flow). We
-        // don't assert on the Discord redirect URL itself because the test host
-        // may not have OAuth configured; we just assert the request did not 400.
-        var resp = await client.GetAsync("/api/auth/login?returnUrl=/safe-path");
-        ((int)resp.StatusCode).Should().BeLessThan(500);
+        using var response = await client.GetAsync("/api/auth/login?returnUrl=/admin");
+        response.StatusCode.Should().Be(HttpStatusCode.Redirect);
+        var state = QueryHelpers.ParseQuery(response.Headers.Location!.Query)["state"].ToString();
+        var discord = _factory.Services.GetRequiredService<IOptionsMonitor<DiscordAuthenticationOptions>>()
+            .Get(DiscordAuthenticationDefaults.AuthenticationScheme);
+        discord.StateDataFormat.Unprotect(state)!.RedirectUri.Should().Be("http://localhost:5173/admin");
+    }
+
+    [Fact]
+    public async Task InvalidCallbackIsNeutralAndDoesNotEchoProviderInput()
+    {
+        using var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        var response = await client.GetAsync("/signin-discord?error=access_denied&state=local-invalid");
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        response.Headers.Location.Should().BeNull();
+        response.Headers.CacheControl!.NoStore.Should().BeTrue();
+        (await response.Content.ReadAsStringAsync()).Should().NotContain("local-invalid");
     }
 }

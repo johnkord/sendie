@@ -1,14 +1,13 @@
 import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
 import { signalingService } from './SignalingService';
 import { cryptoService } from './CryptoService';
-import { verificationService } from './VerificationService';
 import {
   classifyTimelineChange,
   expectedMediaTime,
   type TimelinePoint,
 } from './watchPartySync';
 import type { DataChannelMessage } from '../types';
-import { useAppStore } from '../stores/appStore';
+import { roomAllowsFileSender, useAppStore } from '../stores/appStore';
 import { sanitizeFilename } from '../utils/formatters';
 import {
   WATCH_PARTY_FORWARD_CHUNK_SIZE,
@@ -21,13 +20,8 @@ import {
 /**
  * Synced media playback ("watch party") service.
  *
- * Implements v1 of docs/synced-media-playback-proposal.md:
- *
- *   - Each peer loads a local video file via the file picker. We do
- *     not transfer the bytes inside the watch-party flow; the
- *     existing MultiPeerFileTransferService still exists for users
- *     who need to share. Trust-the-user that the files are the same
- *     movie.
+ *   - Local mode assumes participants selected the same movie.
+ *     Forward mode offers the host's file over each protected link.
  *   - One peer is the "host" with authoritative timeline. Host sends
  *     wp-timeline messages over the existing data channel; followers
  *     run a drift loop on every rendered frame to converge.
@@ -38,14 +32,6 @@ import {
  *   - Lookahead reservation for play / seek transitions (anchorMono is
  *     set 500 ms in the future) so all peers begin playback at the
  *     same wall-clock instant rather than catching up.
- *
- * Out of scope for v1 (see proposal sections 3.4, 5, 6 for plan):
- *   - Reactions on the timeline, chapter-marker auto-pause,
- *     audio-fingerprint cross-validation
- *   - Document Picture-in-Picture detach
- *   - Subtitle file sharing
- *   - Democratic mode (anyone can pause); v1 is host-controlled with
- *     an explicit transfer-host flow
  */
 
 // How often the host re-broadcasts its timeline state during playback.
@@ -99,11 +85,6 @@ export type WatchPartyRole = 'host' | 'follower' | 'idle';
 // 'forward' = host sends the file bytes to peers via the data channel;
 // peers play from the resulting in-memory Blob URL with the timeline
 // algorithm.
-//
-// A third mode ('stream', captureStream-based live re-encode) was
-// shipped briefly in v2 and removed. A progressive 'forward'
-// variant (transmux + MSE, and Service Worker byte-range proxy)
-// was attempted twice and reverted; see docs/transmuxing-research.md.
 export type WatchPartyMode = 'local' | 'forward';
 
 // --- Forward-mode tuning ---
@@ -112,7 +93,7 @@ export type WatchPartyMode = 'local' | 'forward';
 // bytes; resume after the channel drains. We poll instead of using
 // the bufferedamountlow event because the file-transfer service
 // also subscribes to that event.
-const FORWARD_HIGH_WATERMARK = 8 * 1024 * 1024;
+const FORWARD_HIGH_WATERMARK = 128 * 1024;
 
 export interface WatchPartyState {
   // Stable id assigned at session start by the host. Followers ignore
@@ -138,11 +119,7 @@ export interface WatchPartyState {
   // Peers that declined or could not prepare storage. Hosts treat these
   // peers as not participating rather than blocking playback forever.
   forwardDeclined: Set<string>;
-  // Optional explicit URL the UI should bind to the <video> element.
-  // Set by progressive-playback paths; null in normal forward mode
-  // (UI falls back to URL.createObjectURL(localFile)). Currently
-  // always null; reserved for a future re-attempt at progressive
-  // playback (see docs/transmuxing-research.md).
+  // Null selects the UI's object URL for the local or received file.
   playbackUrl: string | null;
   // Last-seen heartbeat info (followers only).
   lastTimelineAt: number;
@@ -266,6 +243,7 @@ class WatchPartyService {
   // is unavailable or blocked.
   private receiveBuffers: Map<number, Uint8Array> = new Map();
   private receiveOfferPeerId: string | null = null;
+  private receiveGeneration = 0;
   private receiveOfferSessionId: string | null = null;
   private receiveFromPeerId: string | null = null;
   private receiveTotalChunks = 0;
@@ -303,6 +281,7 @@ class WatchPartyService {
       this.resolveForwardDecision(peerId, false);
       this.forwardCancelByPeer.get(peerId)?.();
       this.forwardCancelByPeer.delete(peerId);
+      if (this.receiveOfferPeerId === peerId) this.resetIncomingForwardFields();
       // If the host disconnected, stop the session locally and let
       // the user know. We don't auto-promote in v1; the user explicitly
       // takes over via the host-request flow.
@@ -316,6 +295,7 @@ class WatchPartyService {
     // a late joiner sees us in the right state without waiting for the
     // next heartbeat.
     multiPeerWebRTCService.on('onDataChannelOpen', (peerId) => {
+      this.enforceSendingPolicy();
       if (this.state.role === 'host' && this.state.sessionId) {
         this.sendTimeline(peerId);
         // Forward-mode late-joiner: start a fresh forward to this peer.
@@ -341,6 +321,14 @@ class WatchPartyService {
 
   resetAcceptIncomingMedia(): void {
     this.acceptIncomingMedia = async () => false;
+  }
+
+  enforceSendingPolicy(): void {
+    const sender = this.state.role === 'host' ? this.getMyPeerId() : this.state.hostPeerId ?? this.receiveOfferPeerId;
+    if (sender && !roomAllowsFileSender(sender)) {
+      this.leave();
+      this.surfaceError('Watch party ended: only the room host may send files now.');
+    }
   }
 
   getState(): Readonly<WatchPartyState> { return this.state; }
@@ -388,12 +376,11 @@ class WatchPartyService {
       throw new Error('Already in a watch party. Leave first.');
     }
     const openPeers = multiPeerWebRTCService.getOpenChannels();
-    if (openPeers.some((peerId) => !verificationService.isVerified(peerId))) {
+    if (!openPeers.length) {
       throw new Error('Wait for every connected peer to finish channel verification.');
     }
-    const room = useAppStore.getState().connection;
     const myPeerId = this.getMyPeerId();
-    if (room.isHostOnlySending && myPeerId !== room.hostConnectionId) {
+    if (!roomAllowsFileSender(myPeerId)) {
       throw new Error('Only the room host may start a watch party in host-only mode.');
     }
     const sessionId = cryptoService.generateFileId();
@@ -877,7 +864,7 @@ class WatchPartyService {
     if (
       msg.type.startsWith('wp-')
       && msg.type !== 'wp-file-start'
-      && !verificationService.isVerified(peerId)
+      && !multiPeerWebRTCService.isDataChannelOpen(peerId)
     ) {
       return;
     }
@@ -902,7 +889,7 @@ class WatchPartyService {
     peerId: string,
     msg: Extract<DataChannelMessage, { type: 'wp-timeline' }>,
   ): void {
-    if (msg.hostPeerId !== peerId || !this.peerMayHostWatchParty(peerId)) return;
+    if (msg.hostPeerId !== peerId || !roomAllowsFileSender(peerId)) return;
     if (
       this.state.role === 'follower'
       && this.state.hostPeerId
@@ -1234,6 +1221,7 @@ class WatchPartyService {
   // -------- Forward mode: host-side file fan-out --------
 
   private async startForwardTo(peerId: string): Promise<void> {
+    this.enforceSendingPolicy();
     const file = this.forwardSourceFile;
     if (!file || this.state.role !== 'host') return;
     if (!multiPeerWebRTCService.isDataChannelOpen(peerId)) return;
@@ -1257,7 +1245,9 @@ class WatchPartyService {
       totalChunks,
     };
     const accepted = await this.offerForwardToPeer(peerId, start);
-    if (!accepted || cancelled) {
+    this.enforceSendingPolicy();
+    if (cancelled) return;
+    if (!accepted) {
       this.state.forwardProgress.delete(peerId);
       this.state.forwardDeclined.add(peerId);
       this.forwardCancelByPeer.delete(peerId);
@@ -1301,6 +1291,8 @@ class WatchPartyService {
         (i + 1) * WATCH_PARTY_FORWARD_CHUNK_SIZE,
       );
       const buf = await slice.arrayBuffer();
+      this.enforceSendingPolicy();
+      if (cancelled || this.state.sessionId !== start.sessionId) return;
       const b64 = bytesToBase64(new Uint8Array(buf));
       const msg: DataChannelMessage = {
         type: 'wp-file-chunk-meta',
@@ -1308,7 +1300,11 @@ class WatchPartyService {
         chunkIndex: i,
         data: b64,
       };
-      multiPeerWebRTCService.sendTo(peerId, JSON.stringify(msg));
+      if (!multiPeerWebRTCService.sendTo(peerId, JSON.stringify(msg))) {
+        this.forwardCancelByPeer.delete(peerId);
+        this.surfaceError('The protected connection closed before all watch-party bytes could be sent.');
+        return;
+      }
       // Approximate progress (host's view) using i+1.
       this.state.forwardProgress.set(peerId, ((i + 1) / totalChunks) * 0.99);
       // Throttle re-renders: emit state every 16 chunks.
@@ -1408,7 +1404,7 @@ class WatchPartyService {
     }
     const room = useAppStore.getState().connection;
     const validationError = validateWatchPartyFileStart(peerId, msg, {
-      peerVerified: verificationService.isVerified(peerId),
+      peerVerified: multiPeerWebRTCService.isDataChannelOpen(peerId),
       roomHostOnly: room.isHostOnlySending,
       roomHostPeerId: room.hostConnectionId,
       activeWatchPartyHostPeerId:
@@ -1424,6 +1420,7 @@ class WatchPartyService {
       return;
     }
 
+    const generation = ++this.receiveGeneration;
     this.receiveOfferPeerId = peerId;
     this.receiveOfferSessionId = msg.sessionId;
     const safeFileName = sanitizeFilename(msg.mediaName);
@@ -1438,8 +1435,8 @@ class WatchPartyService {
     } catch (error) {
       console.error('[watch-party] Incoming-media prompt failed:', error);
     }
-    if (this.receiveOfferPeerId !== peerId) return;
-    if (!accepted || !verificationService.isVerified(peerId)) {
+    if (this.receiveGeneration !== generation || this.receiveOfferPeerId !== peerId) return;
+    if (!accepted || !multiPeerWebRTCService.isDataChannelOpen(peerId)) {
       this.receiveOfferPeerId = null;
       this.receiveOfferSessionId = null;
       this.sendForwardDecline(peerId, msg.sessionId);
@@ -1447,8 +1444,9 @@ class WatchPartyService {
     }
 
     try {
-      await this.prepareForwardStorage(msg.mediaSize, msg.sessionId);
+      await this.prepareForwardStorage(msg.mediaSize, msg.sessionId, generation);
     } catch (error) {
+      if (this.receiveGeneration !== generation) return;
       this.receiveOfferPeerId = null;
       this.receiveOfferSessionId = null;
       const reason = error instanceof Error ? error.message : 'Could not prepare media storage.';
@@ -1456,6 +1454,7 @@ class WatchPartyService {
       this.surfaceError(reason);
       return;
     }
+    if (this.receiveGeneration !== generation) return;
     if (this.receiveOfferPeerId !== peerId) {
       const writable = this.receiveOpfsWritable;
       const opfsName = this.receiveOpfsName;
@@ -1530,11 +1529,12 @@ class WatchPartyService {
       );
       return;
     }
+    const generation = this.receiveGeneration;
     this.receiveNextChunk += 1;
     this.receiveWriteQueue = this.receiveWriteQueue
       .then(async () => {
         if (
-          this.receiveFromPeerId !== peerId
+          generation !== this.receiveGeneration || this.receiveFromPeerId !== peerId
           || this.state.sessionId !== msg.sessionId
         ) return;
         if (this.receiveOpfsWritable) {
@@ -1542,6 +1542,7 @@ class WatchPartyService {
         } else {
           this.receiveBuffers.set(msg.chunkIndex, bytes);
         }
+        if (generation !== this.receiveGeneration) return;
         this.receiveBytesWritten += bytes.byteLength;
         const committed = msg.chunkIndex + 1;
         this.state.forwardProgress.set(peerId, committed / this.receiveTotalChunks);
@@ -1558,6 +1559,7 @@ class WatchPartyService {
         }
       })
       .catch((error) => {
+        if (generation !== this.receiveGeneration) return;
         const message = error instanceof Error ? error.message : 'Media storage write failed.';
         this.failIncomingForward(peerId, message);
       });
@@ -1567,7 +1569,9 @@ class WatchPartyService {
     peerId: string,
     msg: Extract<DataChannelMessage, { type: 'wp-file-end' }>,
   ): void {
+    const generation = this.receiveGeneration;
     void this.finishIncomingForward(peerId, msg).catch((error) => {
+      if (generation !== this.receiveGeneration) return;
       const reason = error instanceof Error ? error.message : 'Could not finalize watch-party media.';
       this.failIncomingForward(peerId, reason);
     });
@@ -1587,8 +1591,9 @@ class WatchPartyService {
       this.failIncomingForward(peerId, 'The sender ended the transfer before every chunk arrived.');
       return;
     }
+    const generation = this.receiveGeneration;
     await this.receiveWriteQueue;
-    if (peerId !== this.receiveFromPeerId) return;
+    if (generation !== this.receiveGeneration || peerId !== this.receiveFromPeerId) return;
     if (this.receiveBytesWritten !== this.receiveExpectedBytes) {
       this.failIncomingForward(
         peerId,
@@ -1601,8 +1606,10 @@ class WatchPartyService {
     let source: Blob;
     if (this.receiveOpfsWritable && this.receiveOpfsHandle) {
       await this.receiveOpfsWritable.close();
+      if (generation !== this.receiveGeneration) return;
       this.receiveOpfsWritable = null;
       source = await this.receiveOpfsHandle.getFile();
+      if (generation !== this.receiveGeneration) return;
     } else {
       const parts: BlobPart[] = [];
       for (let index = 0; index < this.receiveTotalChunks; index += 1) {
@@ -1637,7 +1644,7 @@ class WatchPartyService {
     } satisfies DataChannelMessage));
   }
 
-  private async prepareForwardStorage(mediaSize: number, sessionId: string): Promise<void> {
+  private async prepareForwardStorage(mediaSize: number, sessionId: string, generation: number): Promise<void> {
     this.receiveBuffers.clear();
     if (typeof navigator.storage?.getDirectory === 'function') {
       let root: FileSystemDirectoryHandle | null = null;
@@ -1652,12 +1659,19 @@ class WatchPartyService {
           );
         }
         if (typeof navigator.storage.persist === 'function') {
-          await navigator.storage.persist().catch(() => false);
+          // Firefox can keep the persistence prompt pending. Durability against
+          // eviction is optional; preparing and committing the actual sink is not.
+          void navigator.storage.persist().catch(() => false);
         }
         root = await navigator.storage.getDirectory();
         opfsName = `sendie-watch-${sessionId}-${crypto.randomUUID()}`;
         const handle = await root.getFileHandle(opfsName, { create: true });
         const writable = await handle.createWritable();
+        if (generation !== this.receiveGeneration) {
+          await writable.abort();
+          await root.removeEntry(opfsName);
+          return;
+        }
         this.receiveOpfsHandle = handle;
         this.receiveOpfsWritable = writable;
         this.receiveOpfsName = opfsName;
@@ -1703,6 +1717,7 @@ class WatchPartyService {
   }
 
   private resetIncomingForwardFields(): void {
+    ++this.receiveGeneration;
     this.receiveOfferPeerId = null;
     this.receiveOfferSessionId = null;
     this.receiveFromPeerId = null;
@@ -1735,12 +1750,6 @@ class WatchPartyService {
     } catch {
       // Best effort. The browser may already have evicted the entry.
     }
-  }
-
-  private peerMayHostWatchParty(peerId: string): boolean {
-    const room = useAppStore.getState().connection;
-    return !room.isHostOnlySending
-      || (!!room.hostConnectionId && room.hostConnectionId === peerId);
   }
 
   private handleFileAck(

@@ -1,5 +1,14 @@
 namespace Sendie.Server.Models;
 
+public static class RoomProtocol
+{
+    public const int Version = 3;
+    public const string HubPath = "/hubs/v3/signaling";
+    public const string ApiPath = "/api/v3/sessions";
+    public static bool IsToken(string? value) =>
+        value is { Length: 22 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+}
+
 public record Session(
     string Id,
     DateTime CreatedAt,
@@ -13,18 +22,11 @@ public record Session(
     bool IsHostOnlySending = false,
     string? CreatorUserId = null,  // Discord user ID of the session creator (host)
     bool IsHostConnected = false,  // Whether the host is currently connected to the session
-    DateTime? HostLastSeen = null,  // When the host was last connected (for grace period)
-                                    // Phase 6.1 (audit C4): peppered HMAC of the join secret. The plaintext
-                                    // secret travels only in the URL fragment and is never sent to the server
-                                    // until JoinSession validates it. Compared with constant-time equality.
-                                    // Null only on legacy sessions created before the cutover (purged after 24h).
-    string? SecretHash = null
+    DateTime? HostLastSeen = null
 );
 
-// Returned to the session creator on POST /api/sessions. Distinct from the
-// stored Session record because the plaintext secret is delivered exactly once
-// and never persisted on the server.
-public record SessionCreationResponse(
+/// <summary>Signaling admission only. The complete invitation is assembled in the host browser.</summary>
+public sealed record SessionCreationResponse(
     string Id,
     string Secret,
     DateTime CreatedAt,
@@ -34,7 +36,26 @@ public record SessionCreationResponse(
     int PeerCount,
     bool IsLocked,
     bool IsHostOnlySending
-);
+)
+{
+    public int ProtocolVersion => RoomProtocol.Version;
+}
+
+/// <summary>Versioned admission result; the roster and policy are returned only after admission.</summary>
+public sealed record JoinSessionResponse(
+    bool Success,
+    string? Error = null,
+    bool IsInitiator = false,
+    string[]? ExistingPeers = null,
+    bool IsHost = false,
+    string? HostConnectionId = null,
+    int? MaxPeers = null,
+    bool IsLocked = false,
+    bool IsHostOnlySending = false,
+    DateTimeOffset? AbsoluteExpiresAt = null)
+{
+    public int ProtocolVersion => RoomProtocol.Version;
+}
 
 public record Peer(
     string ConnectionId,
@@ -55,16 +76,5 @@ public record IceCandidateMessage(
     int? SdpMLineIndex
 ) : SignalingMessage("ice-candidate");
 
-public record PublicKeyMessage(string KeyJwk) : SignalingMessage("public-key");
-
-public record SignatureMessage(
-    string Signature,
-    string Challenge
-) : SignalingMessage("signature");
-
-// Configuration
-public record IceServerConfig(
-    string[] Urls,
-    string? Username = null,
-    string? Credential = null
-);
+/// <summary>Public STUN endpoints. Relay credentials do not belong in this response.</summary>
+public sealed record IceServerConfig(string[] Urls);

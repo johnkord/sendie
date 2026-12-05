@@ -6,11 +6,9 @@ import { formatFileSize } from '../utils/formatters';
 
 /**
  * Watch-party panel: lets one peer host a synced playback session and
- * everyone else join with their local copy of the same media file.
+ * everyone else join with a local copy or accept a forwarded file.
  *
- * Implementation of slice 1 from
- * docs/synced-media-playback-proposal.md. Drag-drop / click to load a
- * local file. Host gets play / pause / seek controls; followers see a
+ * The host gets play / pause / seek controls; followers see a
  * passive video player that converges on the host's timeline via
  * WatchPartyService's drift loop.
  */

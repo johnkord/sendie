@@ -4,6 +4,8 @@ import { useAppStore } from '../stores/appStore';
 
 const harness = vi.hoisted(() => ({
   dataHandler: null as ((peerId: string, data: ArrayBuffer | string) => void) | null,
+  opened: null as ((peerId: string) => void) | null,
+  openPeers: [] as string[],
   verified: true,
   sendTo: vi.fn((_peerId: string, _data: ArrayBuffer | string) => true),
   broadcast: vi.fn(() => ({ success: [], failed: [] })),
@@ -13,20 +15,15 @@ vi.mock('./MultiPeerWebRTCService', () => ({
   multiPeerWebRTCService: {
     on: vi.fn((event: string, handler: (peerId: string, data: ArrayBuffer | string) => void) => {
       if (event === 'onDataChannelMessage') harness.dataHandler = handler;
+      if (event === 'onDataChannelOpen') harness.opened = id => handler(id, '');
       return () => {};
     }),
     sendTo: harness.sendTo,
     broadcast: harness.broadcast,
-    getOpenChannels: vi.fn(() => []),
-    isDataChannelOpen: vi.fn(() => true),
+    getOpenChannels: vi.fn(() => harness.openPeers),
+    isDataChannelOpen: vi.fn(() => harness.verified),
     getBufferedAmount: vi.fn(() => 0),
     getCurrentRoundTripTime: vi.fn(async () => 0.01),
-  },
-}));
-
-vi.mock('./VerificationService', () => ({
-  verificationService: {
-    isVerified: vi.fn(() => harness.verified),
   },
 }));
 
@@ -72,6 +69,7 @@ describe('WatchPartyService forward receive protocol', () => {
     watchPartyService.leave();
     watchPartyService.resetAcceptIncomingMedia();
     harness.verified = true;
+    harness.openPeers = [];
     harness.sendTo.mockClear();
     harness.broadcast.mockClear();
     useAppStore.setState((state) => ({
@@ -108,6 +106,20 @@ describe('WatchPartyService forward receive protocol', () => {
       sessionId: 'watch-session',
     });
     expect(watchPartyService.getState().role).toBe('idle');
+  });
+
+  it('stops a guest-hosted party when the room restricts sending, including for later listeners', async () => {
+    harness.openPeers = [peerId];
+    await watchPartyService.startAsHost(new File(['sample movie'], 'movie.webm'), 'forward');
+    expect(sentMessages().some(m => m.type === 'wp-file-start')).toBe(true);
+    useAppStore.getState().setConnection({ isHostOnlySending: true, hostConnectionId: peerId });
+    watchPartyService.enforceSendingPolicy();
+    expect(watchPartyService.getState().role).toBe('idle');
+    harness.sendTo.mockClear();
+    emit({ type: 'wp-file-accept', sessionId: 'watch-session' });
+    harness.opened!('late-viewer');
+    await Promise.resolve();
+    expect(sentMessages()).toEqual([]);
   });
 
   it('accepts, commits, and acknowledges exact media bytes', async () => {
@@ -175,5 +187,36 @@ describe('WatchPartyService forward receive protocol', () => {
       sessionId: 'watch-session',
     });
     expect(watchPartyService.getState().role).toBe('idle');
+  });
+
+  it('does not reuse consent from a previous room when the same peer has another offer pending', async () => {
+    let first!: (answer: boolean) => void, second!: (answer: boolean) => void;
+    watchPartyService.setAcceptIncomingMedia(() => new Promise(resolve => { first = resolve; }));
+    emit(startMessage());
+    watchPartyService.leave();
+    harness.sendTo.mockClear();
+    watchPartyService.setAcceptIncomingMedia(() => new Promise(resolve => { second = resolve; }));
+    emit({ ...startMessage(), sessionId: 'next-party' });
+    first(true);
+    await Promise.resolve();
+    expect(sentMessages()).toHaveLength(0);
+    second(false);
+    await vi.waitFor(() => expect(sentMessages()).toEqual([{ type: 'wp-file-decline', sessionId: 'next-party' }]));
+    expect(watchPartyService.getState().role).toBe('idle');
+  });
+
+  it('opens the actual sink without waiting for an optional persistence permission decision', async () => {
+    const getDirectory = vi.fn(async () => ({
+      getFileHandle: async () => ({ createWritable: async () => ({ abort: async () => {} }) }),
+      removeEntry: async () => {},
+    }));
+    Object.defineProperty(navigator, 'storage', { configurable: true, value: {
+      estimate: async () => ({ quota: 1024, usage: 0 }),
+      persist: () => new Promise<boolean>(() => {}), getDirectory,
+    } });
+    watchPartyService.setAcceptIncomingMedia(async () => true);
+    emit(startMessage());
+    await vi.waitFor(() => expect(sentMessages()).toContainEqual({ type: 'wp-file-accept', sessionId: 'watch-session' }));
+    expect(getDirectory).toHaveBeenCalledOnce();
   });
 });

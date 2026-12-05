@@ -1,59 +1,115 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+    tags: ['v*-preview.*']
 
 permissions:
   contents: read
 
 jobs:
   client:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: client
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: 24
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.x
           cache: npm
           cache-dependency-path: client/package-lock.json
       - run: npm ci
-      - run: npm run lint
-      - run: npm run test:coverage
-      - run: npm run build
-      - run: npm audit --omit=dev
+      - run: npm run lint && npm run test:coverage && npm run build
+      - run: npm audit
 
   server:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: server/Sendie.Server.Tests
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: 10.0.x
-      - run: dotnet restore
-      - run: dotnet test --no-restore --configuration Release
+      - run: dotnet restore server/Sendie.Server.Tests -p:NuGetAuditMode=all -warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904
+      - run: dotnet test server/Sendie.Server.Tests --no-restore --configuration Release
 
-  app-service-kit:
-    runs-on: ubuntu-latest
+  edge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.x
+      - run: node --test deploy/azure-vm/*.test.mjs
+      - name: Compile Azure templates without a subscription
+        run: |
+          az bicep build --file deploy/azure-vm/main.bicep --outfile "$RUNNER_TEMP/sendie-main.json"
+          az bicep build --file deploy/azure-vm/https-nsg.bicep --outfile "$RUNNER_TEMP/sendie-nsg.json"
+      - run: scripts/edge.sh verify "ci-${GITHUB_SHA}"
+
+  provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.x
+      - run: bash client/crypto/validate.sh
+      - name: Check redistributed compiler and runtime notices
+        run: |
+          bash client/licenses/emscripten-notices.sh > "$RUNNER_TEMP/emscripten-notices.txt"
+          cmp "$RUNNER_TEMP/emscripten-notices.txt" client/public/pq-v2/LICENSE.emscripten.txt
+
+  browsers:
+    name: browser (${{ matrix.host }} to ${{ matrix.guest }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [chrome, firefox]
+        guest: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.x
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            tests/browser/package-lock.json
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: 10.0.x
-      - run: dotnet build deploy/azure-app-service/hosting/Sendie.ClientHosting.csproj --configuration Release
-      - run: az bicep build --file deploy/azure-app-service/main.bicep --stdout > /dev/null
+      - run: npm --prefix client ci && npm --prefix client run build
+      - run: npm --prefix tests/browser ci && npm --prefix tests/browser run test:audit
+      - run: npx --no-install playwright-core install --with-deps chromium firefox
+        working-directory: tests/browser
+      - run: command -v ffmpeg >/dev/null || { sudo -A apt-get update && sudo -A apt-get install -y ffmpeg; }
+      - run: node tests/browser/run.mjs "${{ matrix.host }}" "${{ matrix.guest }}"
 
-  containers:
-    runs-on: ubuntu-latest
-    needs: [client, server]
+  qualified:
+    name: Preview qualification
+    if: always()
+    needs: [client, server, edge, provider, browsers]
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build --tag sendie-client:ci client
-      - run: docker build --tag sendie-server:ci server/Sendie.Server
+      - name: Require every gate, including the entire browser matrix
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length == 5 and all(.[]; .result == "success")' <<<"$RESULTS"

@@ -12,10 +12,10 @@ out/
 
 # Environment files
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+*.env
+!.env.example
+!*.env.example
 
 # IDE
 .idea/
@@ -40,8 +40,15 @@ coverage/
 *.local
 .cache/
 
-# Kubernetes secrets (use secrets.yaml.template as reference)
-k8s/secrets.yaml
-
-# Server data directory (persisted runtime data)
+# Local credentials and access-state backups. Keep these outside the checkout.
+*.pem
+*.key
+*.pfx
+*.p12
+*.cms
+allowlist.json
+key-*.xml
+revocation-*.xml
+operator-profile.json
+.sendie-fixture-*/
 server/Sendie.Server/data/

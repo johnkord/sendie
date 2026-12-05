@@ -1,948 +1,458 @@
-import { signalingService } from './SignalingService';
+import { isRoomToken, signalingService } from './SignalingService';
+import { dtlsFingerprint, ROOM_CHANNEL, SecurePeerChannel, type Intro, type PeerTrust } from './SecurePeerChannel';
+import { signalingSdp } from './rtcSdp';
+import type { MediaSourceKind } from '../types';
+import type { RoomCredential } from './roomCredential';
+import { freshBearer, matchesBearer, type RoomInvite } from './roomInvite';
 
+type Payload = ArrayBuffer | string;
 export type MultiPeerWebRTCEvents = {
-  onPeerConnected: (peerId: string) => void;
-  onPeerDisconnected: (peerId: string) => void;
-  onDataChannelOpen: (peerId: string) => void;
-  onDataChannelClose: (peerId: string) => void;
-  onDataChannelMessage: (peerId: string, data: ArrayBuffer | string) => void;  // Chat channel uses a separate SCTP stream so file-transfer flow control
-  // does not head-of-line block messages.
-  onChatChannelOpen: (peerId: string) => void;
-  onChatMessage: (peerId: string, data: string) => void;  onError: (peerId: string, error: Error) => void;
-  // PoC: voice/video. Fires when the remote peer adds a media track.
-  // The page wires this to a hidden <audio autoplay>/<video> element.
-  onTrack: (peerId: string, stream: MediaStream, kind: 'audio' | 'video') => void;
-  // PoC: bound-SAS invariant violation. Fires if a renegotiation arrives
-  // with a DTLS fingerprint different from the one observed at first
-  // verification. The page tears down the channel.
-  onFingerprintInvariantViolated: (peerId: string, expected: string, got: string) => void;
+  onPeerConnected: (id: string) => void;
+  onPeerDisconnected: (id: string) => void;
+  onDataChannelOpen: (id: string) => void;
+  onDataChannelClose: (id: string) => void;
+  onDataChannelMessage: (id: string, data: Payload) => void;
+  onChatMessage: (id: string, data: string) => void;
+  onInviteUpdated: (invite: RoomInvite) => void;
+  onError: (id: string, error: Error) => void;
+  onTrack: (id: string, stream: MediaStream, kind: 'audio' | 'video', source: MediaSourceKind) => void;
+  onFingerprintInvariantViolated: (id: string, expected: string, got: string) => void;
+};
+const sources: readonly MediaSourceKind[] = ['mic', 'camera', 'screen', 'screen-audio'];
+const mediaKind = (source: MediaSourceKind) => source === 'mic' || source === 'screen-audio' ? 'audio' : 'video';
+const MEDIA_CONTROL = '\u001esendie/media/v2:';
+const SCREEN_FANOUT = 4;
+type LocalSource = { track: MediaStreamTrack; stream: MediaStream };
+type Slot = { keyId: number; tx: RTCRtpTransceiver; mid: string | null; accepted: boolean };
+type Mapping = { source: MediaSourceKind; keyId: number; mid: string };
+type EventArgs = { [K in keyof MultiPeerWebRTCEvents]: Parameters<MultiPeerWebRTCEvents[K]> };
+class RoomEvents<E extends { [K in keyof E]: unknown[] }> {
+  private listeners: { [K in keyof E]?: Set<(...args: E[K]) => void> } = {};
+  on<K extends keyof E>(name: K, fn: (...args: E[K]) => void) {
+    const listeners = this.listeners[name] ??= new Set();
+    listeners.add(fn);
+    return () => { listeners.delete(fn); };
+  }
+  protected emit<K extends keyof E>(name: K, ...args: E[K]) {
+    const listeners = this.listeners[name];
+    if (listeners) for (const fn of listeners) fn(...args);
+  }
+}
+type Peer = {
+  pc: RTCPeerConnection; secure?: SecurePeerChannel; pending: RTCIceCandidateInit[];
+  makingOffer: boolean; ignoreOffer: boolean; fingerprint?: string;
+  slots: Map<MediaSourceKind, Slot>; receivers: Map<string, RTCTrackEvent>;
+  maps: Map<string, Mapping>; seen: Set<number>; wired: Set<string>;
 };
 
-interface IceServerConfig {
-  urls: string[];
-  username?: string;
-  credential?: string;
+function checkIce(value: unknown): value is RTCIceServer[] {
+  return Array.isArray(value) && value.every(item => item && typeof item === 'object' &&
+    (typeof item.urls === 'string' || (Array.isArray(item.urls) && item.urls.every((s: unknown) => typeof s === 'string'))));
 }
+export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
+  private peers = new Map<string, Peer>();
+  private iceServers: RTCIceServer[] = [];
+  private localId = '';
+  private room = '';
+  private tracks = new Map<MediaSourceKind, LocalSource>();
+  private generation = 0;
+  private authority?: { credential: RoomCredential; invite: RoomInvite; creator: boolean; hostId: string | null; locked: boolean };
+  private introductions = new Map<string, string>();
+  private revoked = new Set<string>();
+  private blockedIds = new Set<string>();
+  private rotation: symbol | null = null;
 
-interface PeerConnectionInfo {
-  connection: RTCPeerConnection;
-  dataChannel: RTCDataChannel | null;
-  // Separate channel for human chat so file-transfer flow control does not
-  // delay messages. Same DTLS / SCTP transport, different SCTP stream.
-  chatChannel: RTCDataChannel | null;
-  pendingCandidates: RTCIceCandidateInit[];
-  // Perfect-negotiation per-peer state. See
-  // https://w3c.github.io/webrtc-pc/#perfect-negotiation-example
-  makingOffer: boolean;
-  ignoreOffer: boolean;
-  // The polite peer rolls back on glare. Determined by lexicographic
-  // comparison of connection IDs so both ends agree without coordination.
-  polite: boolean;
-  // Bound-SAS invariant: pinned remote DTLS fingerprint. Set by
-  // VerificationService when verification succeeds. Any subsequent
-  // renegotiation whose remote SDP fingerprint differs is treated as a
-  // possible MITM and the channel is torn down.
-  pinnedRemoteFp: string | null;
-}
-
-/**
- * Multi-peer WebRTC service that manages connections to multiple peers
- * using a full-mesh topology.
- */
-export class MultiPeerWebRTCService {
-  private peerConnections: Map<string, PeerConnectionInfo> = new Map();
-  // Events support multiple subscribers (the file-transfer service and the
-  // voice service both want onDataChannelMessage / onPeerDisconnected /
-  // onTrack). We hand out an unsubscribe function from on() so callers can
-  // tear down cleanly on session leave.
-  private events: { [K in keyof MultiPeerWebRTCEvents]?: Set<MultiPeerWebRTCEvents[K]> } = {};
-  private iceServers: IceServerConfig[] = [];
-  private initialized = false;
-  // Local connection ID, set after the SignalR JoinSession call returns.
-  // Used to determine the polite-peer role (lower-id peer is polite).
-  private localConnectionId: string | null = null;
-  // Local outbound audio/video tracks the page has asked us to share.
-  // We add these to every existing peer connection plus any new ones.
-  private localTracks: MediaStreamTrack[] = [];
-  private localStream: MediaStream | null = null;
-  // Per-track stream tag. localStream above is kept for backwards-compat
-  // (single-stream callers use getLocalStream()), but when both camera and
-  // screen are active we have two distinct streams and need to associate
-  // each track with the right one for new-peer-join replays. Without this,
-  // a peer joining mid-share would see both tracks fused under whichever
-  // stream was most recently passed to addLocalTrack().
-  private trackStreams: Map<MediaStreamTrack, MediaStream> = new Map();
-
-  async initialize(): Promise<void> {
-    if (this.initialized) return;
-    
-    // Fetch ICE server configuration
+  get roomGeneration() { return this.generation; }
+  async initialize(room: string) {
+    const generation = ++this.generation;
+    this.room = room;
+    const response = await fetch('/api/ice-servers', { cache: 'no-store' });
+    if (!response.ok) throw new Error('Unable to load this deployment’s connection settings.');
+    const config: unknown = await response.json();
+    if (!checkIce(config)) throw new Error('Invalid ICE server configuration.');
+    if (generation === this.generation) this.iceServers = config;
+  }
+  setLocalConnectionId(id: string) { this.localId = id; }
+  setRoomAuthority(credential: RoomCredential, invite: RoomInvite, creator: boolean, hostId: string | null, locked: boolean) {
+    if (!this.localId || (creator && (credential.pin !== invite.hostPin || hostId !== this.localId)) ||
+        (!creator && hostId === this.localId)) throw new Error('The original host tab is required. Create a new room.');
+    const previous = this.authority;
+    if (previous) this.closeAllConnections();
+    const keepHostLock = creator && previous?.creator && previous.credential === credential;
+    this.authority = { credential, invite, creator, hostId, locked: keepHostLock ? previous.locked : locked };
+    this.introductions.clear();
+  }
+  changeHost(id: string | null) {
+    const a = this.authority;
+    if (!a || id === a.hostId) return;
+    this.introductions.clear();
+    this.closeAllConnections();
+    a.hostId = id;
+  }
+  setHostLock(locked: boolean) {
+    if (this.authority?.creator) this.authority.locked = locked;
+  }
+  disconnectPeer(id: string) {
+    this.blockedIds.add(id);
+    const pin = this.peers.get(id)?.secure?.peerPin || this.introductions.get(id);
+    if (pin) this.revoked.add(pin);
+    this.closePeerConnection(id);
+    if (this.rotation) this.publishRoster(true);
+  }
+  beginKick(id: string) {
+    const a = this.authority;
+    if (!a?.creator || a.hostId !== this.localId) throw new Error('Only the original host can revoke an invitation.');
+    if (this.rotation) throw new Error('A removal is already pending.');
+    const operation = this.rotation = Symbol('kick');
+    this.disconnectPeer(id);
+    // Only the reply to this host-initiated kick can reopen admission.
+    return (admission: string) => {
+      if (this.rotation !== operation || this.authority !== a || !isRoomToken(admission) || admission === a.invite.admission)
+        throw new Error('Invite rotation was not confirmed for this room.');
+      a.invite = { ...a.invite, admission, bearer: freshBearer() };
+      this.rotation = null;
+      this.emit('onInviteUpdated', a.invite);
+      this.publishRoster();
+    };
+  }
+  private publishRoster(revocation = false) {
+    const a = this.authority;
+    if (!a?.creator || (this.rotation && !revocation) || a.hostId !== this.localId) return;
+    const members: Intro[] = [];
+    for (const [id, p] of this.peers) if (p.secure?.ready) members.push([id, p.secure.peerPin]);
+    for (const [id, p] of this.peers) if (p.secure?.ready)
+      p.secure.sendRoster(a.invite, members.filter(([member]) => member !== id));
+  }
+  private acceptRoster(host: Peer, admission: string, bearer: string, entries: Intro[]) {
+    const a = this.authority;
+    if (!a || a.creator || !a.hostId || this.peers.get(a.hostId) !== host || !host.secure?.ready ||
+        host.secure.peerPin !== a.invite.hostPin) throw new Error('Unauthenticated room roster.');
+    const next = new Map(entries);
+    const pins = new Set(entries.map(([, pin]) => pin));
+    if (next.size !== entries.length || pins.size !== entries.length || pins.has(a.invite.hostPin) ||
+        pins.has(a.credential.pin) || next.has(this.localId) || next.has(a.hostId)) throw new Error('Conflicting host introductions.');
+    for (const [id, pin] of next) if (this.blockedIds.has(id) || this.revoked.has(pin)) next.delete(id);
+    const previous = this.introductions;
+    this.introductions = next;
+    for (const [id, pin] of previous) if (next.get(id) !== pin) this.closePeerConnection(id);
+    for (const [id, pin] of next) {
+      this.peers.get(id)?.secure?.introduce(pin);
+      if (this.localId < id) void this.connectToPeer(id).catch(e => {
+        const p = this.peers.get(id);
+        if (p) this.fail(id, p, e);
+      });
+    }
+    if (a.invite.admission !== admission || a.invite.bearer !== bearer) {
+      a.invite = { ...a.invite, admission, bearer };
+      this.emit('onInviteUpdated', a.invite);
+    }
+  }
+  getSafetyCode(id: string) { return this.peers.get(id)?.secure?.safetyCode; }
+  private fail(id: string, peer: Peer, error: unknown) {
+    if (this.peers.get(id) !== peer) return;
+    this.closePeerConnection(id);
+    this.emit('onError', id, error instanceof Error ? error : new Error(String(error)));
+  }
+  createPeerConnection(id: string): RTCPeerConnection {
+    if (this.peers.has(id)) this.closePeerConnection(id);
+    // Chromium must reserve the encoded pipeline at connection creation. The
+    // authenticated source mapping can arrive after the first SDP negotiation.
+    const config: RTCConfiguration & { encodedInsertableStreams: boolean } = {
+      iceServers: this.iceServers, bundlePolicy: 'max-bundle', encodedInsertableStreams: true,
+    };
+    const pc = new RTCPeerConnection(config);
+    const p: Peer = { pc, pending: [], makingOffer: false, ignoreOffer: false, slots: new Map(),
+      receivers: new Map(), maps: new Map(), seen: new Set(), wired: new Set() };
+    this.peers.set(id, p);
+    const current = () => this.peers.get(id) === p;
+    pc.onnegotiationneeded = async () => {
+      if (!current()) return;
+      try {
+        p.makingOffer = true;
+        await pc.setLocalDescription();
+        if (current() && pc.localDescription) {
+          await signalingService.sendOfferTo(id, signalingSdp(pc.localDescription.sdp));
+          if (current()) this.announce(p);
+        }
+      } catch (e) { this.fail(id, p, e); } finally { p.makingOffer = false; }
+    };
+    pc.onicecandidate = ({ candidate }) => {
+      if (current() && candidate) void signalingService.sendIceCandidateTo(id, candidate.candidate, candidate.sdpMid, candidate.sdpMLineIndex)
+        .catch(e => this.fail(id, p, e));
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (!current()) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') this.emit('onPeerConnected', id);
+      if (['failed', 'closed', 'disconnected'].includes(pc.iceConnectionState))
+        this.fail(id, p, 'Peer transport interrupted. Rejoin to establish fresh keys.');
+    };
+    pc.ondatachannel = ({ channel }) => {
+      if (!current()) { channel.close(); return; }
+      this.setup(id, p, channel, false);
+    };
+    pc.ontrack = event => {
+      if (!current()) return;
+      const mid = event.transceiver.mid;
+      if (!p.secure?.ready || !mid || p.receivers.size >= 16 || (p.receivers.has(mid) && p.receivers.get(mid)?.receiver !== event.receiver)) {
+        this.fail(id, p, 'Unexpected or unconfirmed media receiver'); return;
+      }
+      if (p.wired.has(mid)) return;
+      // Unmapped tracks must not be rendered/played even if the remote SDP groups them.
+      event.track.enabled = false;
+      p.receivers.set(mid, event);
+      try { this.bindReceiver(p, mid); } catch (e) { this.fail(id, p, e); }
+    };
+    return pc;
+  }
+  private setup(id: string, p: Peer, dc: RTCDataChannel, initiator: boolean) {
+    if (p.secure || dc.label !== ROOM_CHANNEL || !dc.ordered || dc.maxPacketLifeTime !== null || dc.maxRetransmits !== null) {
+      dc.close(); this.fail(id, p, 'Incompatible or duplicate room channel. Legacy connections are not supported.'); return;
+    }
     try {
-      const response = await fetch('/api/ice-servers');
-      this.iceServers = await response.json();
-    } catch (error) {
-      console.warn('Failed to fetch ICE servers, using defaults:', error);
-      this.iceServers = [
-        { urls: ['stun:stun.l.google.com:19302'] },
-        { urls: ['stun:stun1.l.google.com:19302'] },
-      ];
-    }
-    
-    this.initialized = true;
+      const a = this.authority;
+      if (!a || this.blockedIds.has(id) || (a.creator && a.hostId !== this.localId)) throw new Error('Room authority is unavailable.');
+      const role = a.creator ? 'admitting-host' : a.hostId === id ? 'pinned-host' : 'introduced-peer';
+      if (role === 'pinned-host' && this.revoked.has(a.invite.hostPin)) throw new Error('The host was disconnected locally. Rejoin to reconnect.');
+      const trust: PeerTrust = {
+        credential: a.credential, role, invite: () => a.invite,
+        expectedPin: role === 'pinned-host' ? a.invite.hostPin : this.introductions.get(id),
+        admit: (pin, bearer) => a.creator && this.authority === a && this.peers.get(id) === p &&
+          !a.locked && !this.rotation && !this.blockedIds.has(id) && !this.revoked.has(pin) &&
+          matchesBearer(a.invite.bearer, bearer) && ![...this.peers.values()].some(other => other !== p && other.secure?.ready && other.secure.peerPin === pin),
+        applyRoster: (admission, bearer, members) => this.acceptRoster(p, admission, bearer, members),
+      };
+      p.secure = new SecurePeerChannel(dc, p.pc, this.room, this.localId, id, initiator, trust, {
+        pinned: fp => { p.fingerprint = fp; },
+        ready: () => {
+          if (this.peers.get(id) !== p) return;
+          if (a.creator) this.publishRoster();
+          for (const [source, local] of this.tracks) this.addSlot(p, source, local);
+          void signalingService.reportConnectionEstablished(id).catch(e => this.fail(id, p, e));
+          this.emit('onDataChannelOpen', id);
+        },
+        authenticatedFrame: (source, keyId) => {
+          const mapping = [...p.maps.values()].find(m => m.source === source && m.keyId === keyId);
+          const track = mapping && p.receivers.get(mapping.mid)?.track;
+          if (!mapping || !track || !p.wired.has(mapping.mid)) throw new Error('Media not bound to the confirmed receiver');
+          // Expose only this authenticated track, never siblings from SDP stream grouping.
+          this.emit('onTrack', id, new MediaStream([track]), mediaKind(source), source);
+        },
+        message: (kind, data) => {
+          if (kind === 'chat') {
+            if (typeof data !== 'string') throw new Error('Invalid chat record');
+            this.emit('onChatMessage', id, data);
+          } else if (typeof data === 'string' && data.startsWith(MEDIA_CONTROL)) {
+            this.mediaControl(p, data.slice(MEDIA_CONTROL.length));
+          } else this.emit('onDataChannelMessage', id, data);
+        },
+        failed: reason => this.fail(id, p, reason),
+      });
+    } catch (e) { this.fail(id, p, e); }
   }
-
-  /**
-   * Subscribe to an event. Multiple subscribers are supported per event.
-   * Returns an unsubscribe function.
-   */
-  on<K extends keyof MultiPeerWebRTCEvents>(event: K, handler: MultiPeerWebRTCEvents[K]): () => void {
-    let set = this.events[event];
-    if (!set) {
-      set = new Set() as never;
-      this.events[event] = set;
-    }
-    (set as Set<MultiPeerWebRTCEvents[K]>).add(handler);
-    return () => {
-      (this.events[event] as Set<MultiPeerWebRTCEvents[K]> | undefined)?.delete(handler);
-    };
+  private getPeer(id: string) {
+    if (!this.peers.has(id)) this.createPeerConnection(id);
+    return this.peers.get(id)!;
   }
-
-  private emit<K extends keyof MultiPeerWebRTCEvents>(
-    event: K,
-    ...args: Parameters<MultiPeerWebRTCEvents[K]>
-  ): void {
-    const set = this.events[event] as Set<MultiPeerWebRTCEvents[K]> | undefined;
-    if (!set) return;
-    for (const handler of set) {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (handler as (...a: any[]) => void)(...args);
-      } catch (err) {
-        console.error(`Handler for ${event} threw:`, err);
-      }
-    }
+  async connectToPeer(id: string) {
+    const p = this.getPeer(id);
+    if (p.secure) return;
+    this.setup(id, p, p.pc.createDataChannel(ROOM_CHANNEL, { ordered: true }), true);
   }
-
-  /**
-   * Tell the service what our own SignalR connection ID is. Required for
-   * deterministic polite-peer assignment in the perfect-negotiation pattern.
-   */
-  setLocalConnectionId(id: string): void {
-    this.localConnectionId = id;
-  }
-
-  /**
-   * Create a new peer connection for a specific peer.
-   *
-   * Sets up perfect-negotiation handlers (negotiationneeded, ICE candidate
-   * forwarding, ondatachannel, ontrack). The actual offer is generated by
-   * the negotiationneeded handler whenever the local description goes out
-   * of sync with the remote — either at initial setup (when we add the
-   * data channel below) or later when the page calls addLocalTrack.
-   */
-  createPeerConnection(peerId: string): RTCPeerConnection {
-    // Close existing connection if any
-    if (this.peerConnections.has(peerId)) {
-      this.closePeerConnection(peerId);
-    }
-
-    const connection = new RTCPeerConnection({
-      iceServers: this.iceServers,
-    });
-
-    const peerInfo: PeerConnectionInfo = {
-      connection,
-      dataChannel: null,
-      chatChannel: null,
-      pendingCandidates: [],
-      makingOffer: false,
-      ignoreOffer: false,
-      // polite is resolved lazily by getPolite() below. Resolving here
-      // would freeze in `false` if setLocalConnectionId() has not been
-      // called yet, which would cause both peers to think they are
-      // impolite (glare deadlock). The lazy form re-checks each time we
-      // need it, so it is correct as long as setLocalConnectionId() has
-      // been called by the time the first offer/answer arrives.
-      polite: false,
-      pinnedRemoteFp: null,
-    };
-
-    // Perfect-negotiation: every time our local description needs to change
-    // (new data channel, new track, ICE restart, etc.), this fires and we
-    // produce an offer. setLocalDescription() with no argument is the
-    // "implicit" form that picks the right description type for us.
-    connection.onnegotiationneeded = async () => {
-      try {
-        peerInfo.makingOffer = true;
-        await connection.setLocalDescription();
-        if (connection.localDescription?.sdp) {
-          await signalingService.sendOfferTo(peerId, connection.localDescription.sdp);
-        }
-      } catch (err) {
-        console.error(`negotiationneeded failed for ${peerId}:`, err);
-      } finally {
-        peerInfo.makingOffer = false;
-      }
-    };
-
-    // ICE candidate handler - send to specific peer
-    connection.onicecandidate = async (event) => {
-      if (event.candidate) {
-        try {
-          await signalingService.sendIceCandidateTo(
-            peerId,
-            event.candidate.candidate,
-            event.candidate.sdpMid,
-            event.candidate.sdpMLineIndex
-          );
-        } catch (error) {
-          console.error(`Failed to send ICE candidate to ${peerId}:`, error);
-        }
-      }
-    };
-
-    // Connection state change handler
-    connection.oniceconnectionstatechange = () => {
-      console.log(`ICE connection state for ${peerId}:`, connection.iceConnectionState);
-      
-      switch (connection.iceConnectionState) {
-        case 'connected':
-        case 'completed':
-          this.emit('onPeerConnected', peerId);
-          break;
-        case 'disconnected':
-        case 'failed':
-        case 'closed':
-          this.emit('onPeerDisconnected', peerId);
-          break;
-      }
-    };
-
-    // Handle incoming data channel (when we're the answerer).
-    // Routed by label: 'fileTransfer' is the original payload channel,
-    // 'chat' is for human messages.
-    connection.ondatachannel = (event) => {
-      console.log(`Received '${event.channel.label}' channel from ${peerId}`);
-      if (event.channel.label === 'chat') {
-        this.setupChatChannel(peerId, event.channel);
-      } else {
-        this.setupDataChannel(peerId, event.channel);
-      }
-    };
-
-    // Handle incoming media tracks (audio/video).
-    connection.ontrack = (event) => {
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      console.log(`Received ${event.track.kind} track from ${peerId}`);
-      this.emit('onTrack', peerId, stream, event.track.kind as 'audio' | 'video');
-    };
-
-    this.peerConnections.set(peerId, peerInfo);
-
-    // If we already have local tracks (the user enabled voice before this
-    // peer joined), add them now. This will trigger negotiationneeded.
-    for (const track of this.localTracks) {
-      try {
-        const stream = this.trackStreams.get(track) ?? this.localStream;
-        if (stream) {
-          connection.addTrack(track, stream);
-        } else {
-          connection.addTrack(track);
-        }
-      } catch (err) {
-        console.warn(`Could not add existing local track to ${peerId}:`, err);
-      }
-    }
-
-    return connection;
-  }
-
-  /**
-   * Setup data channel for a peer
-   */
-  private setupDataChannel(peerId: string, channel: RTCDataChannel): void {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return;
-
-    peerInfo.dataChannel = channel;
-    channel.binaryType = 'arraybuffer';
-    channel.bufferedAmountLowThreshold = 64 * 1024;
-
-    channel.onopen = () => {
-      console.log(`Data channel opened with ${peerId}`);
-      // Report connection established to server for TTL management
-      signalingService.reportConnectionEstablished(peerId);
-      this.emit('onDataChannelOpen', peerId);
-    };
-
-    channel.onclose = () => {
-      console.log(`Data channel closed with ${peerId}`);
-      // Report connection closed to server for TTL management
-      signalingService.reportConnectionClosed(peerId);
-      this.emit('onDataChannelClose', peerId);
-    };
-
-    channel.onerror = (error) => {
-      console.error(`Data channel error with ${peerId}:`, error);
-      this.emit('onError', peerId, new Error('Data channel error'));
-    };
-
-    channel.onmessage = (event) => {
-      this.emit('onDataChannelMessage', peerId, event.data);
-    };
-  }
-
-  /**
-   * Set up a chat data channel for a peer. Separate from the main file
-   * transfer channel so chunks and chat messages don't head-of-line block
-   * each other.
-   */
-  private setupChatChannel(peerId: string, channel: RTCDataChannel): void {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return;
-    peerInfo.chatChannel = channel;
-    channel.onopen = () => {
-      console.log(`Chat channel opened with ${peerId}`);
-      this.emit('onChatChannelOpen', peerId);
-    };
-    channel.onclose = () => {
-      console.log(`Chat channel closed with ${peerId}`);
-    };
-    channel.onerror = (error) => {
-      console.error(`Chat channel error with ${peerId}:`, error);
-    };
-    channel.onmessage = (event) => {
-      // Chat messages are JSON strings only.
-      if (typeof event.data === 'string') {
-        this.emit('onChatMessage', peerId, event.data);
-      }
-    };
-  }
-
-  /**
-   * Initiate a connection to a specific peer (existing peer reaching out
-   * to a newly-joined one). Creates the data channel; the perfect-negotiation
-   * handler will produce the offer asynchronously.
-   */
-  async connectToPeer(peerId: string): Promise<void> {
-    let peerInfo = this.peerConnections.get(peerId);
-
-    if (!peerInfo) {
-      this.createPeerConnection(peerId);
-      peerInfo = this.peerConnections.get(peerId)!;
-    }
-
-    // Create data channel as initiator. This triggers negotiationneeded
-    // which produces the offer.
-    const channel = peerInfo.connection.createDataChannel('fileTransfer', {
-      ordered: true,
-    });
-    this.setupDataChannel(peerId, channel);
-
-    // Open the chat channel alongside file transfer. Same DTLS handshake,
-    // separate SCTP stream so file flow control doesn't block chat.
-    const chat = peerInfo.connection.createDataChannel('chat', {
-      ordered: true,
-    });
-    this.setupChatChannel(peerId, chat);
-  }
-
-  /**
-   * Back-compat shim. The page still calls createOfferTo today.
-   * @deprecated use connectToPeer.
-   */
-  async createOfferTo(peerId: string): Promise<void> {
-    return this.connectToPeer(peerId);
-  }
-
-  /**
-   * Resolve whether the local peer should play the polite role for the given
-   * peer. Lexicographic on connection IDs so both ends agree without
-   * coordination. Returns false if our local connection ID is not yet known
-   * — in that case the caller has set up the connection too eagerly and
-   * glare can deadlock; we log a warning so the bug is visible.
-   */
-  private getPolite(peerId: string): boolean {
-    if (!this.localConnectionId) {
-      console.warn(`getPolite(${peerId}) called before setLocalConnectionId; defaulting to impolite`);
-      return false;
-    }
-    return this.localConnectionId < peerId;
-  }
-
-  /**
-   * Handle an incoming offer from a specific peer (perfect-negotiation).
-   *
-   * If we are mid-offer ourselves and we are the impolite peer, we ignore
-   * the incoming offer; the polite peer will roll back theirs. Otherwise,
-   * we accept the remote description (rolling back our local one if needed)
-   * and respond.
-   */
-  async handleOffer(peerId: string, sdp: string): Promise<void> {
-    let peerInfo = this.peerConnections.get(peerId);
-
-    if (!peerInfo) {
-      this.createPeerConnection(peerId);
-      peerInfo = this.peerConnections.get(peerId)!;
-    }
-
-    const connection = peerInfo.connection;
-    const description: RTCSessionDescriptionInit = { type: 'offer', sdp };
-
-    // Glare detection: if we are the impolite peer mid-offer, ignore this
-    // incoming offer. The remote (polite) peer will roll its own offer back.
-    const polite = this.getPolite(peerId);
-    const offerCollision =
-      peerInfo.makingOffer || connection.signalingState !== 'stable';
-    peerInfo.ignoreOffer = !polite && offerCollision;
-    if (peerInfo.ignoreOffer) {
-      console.log(`Ignoring offer from ${peerId} (impolite + glare)`);
-      return;
-    }
-
-    await connection.setRemoteDescription(description);
-    // Bound-SAS invariant check: if we have a pinned remote fingerprint
-    // (verification has previously succeeded), the new SDP must match it.
-    if (!this.checkFingerprintInvariant(peerId)) {
-      // checkFingerprintInvariant already fired the event and torn down.
-      return;
-    }
-    await this.processPendingCandidates(peerId);
-    await connection.setLocalDescription();
-    if (connection.localDescription?.sdp) {
-      await signalingService.sendAnswerTo(peerId, connection.localDescription.sdp);
-    }
-  }
-
-  /**
-   * Handle an incoming answer from a specific peer (perfect-negotiation).
-   */
-  async handleAnswer(peerId: string, sdp: string): Promise<void> {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) {
-      throw new Error(`Peer connection not found for ${peerId}`);
-    }
-
-    await peerInfo.connection.setRemoteDescription({ type: 'answer', sdp });
-    if (!this.checkFingerprintInvariant(peerId)) {
-      return;
-    }
-    await this.processPendingCandidates(peerId);
-  }
-
-  /**
-   * Handle an incoming ICE candidate from a specific peer
-   */
-  async handleIceCandidate(
-    peerId: string, 
-    candidate: string, 
-    sdpMid: string | null, 
-    sdpMLineIndex: number | null
-  ): Promise<void> {
-    const iceCandidate: RTCIceCandidateInit = {
-      candidate,
-      sdpMid,
-      sdpMLineIndex,
-    };
-
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) {
-      console.warn(`No peer connection for ${peerId}, creating one`);
-      this.createPeerConnection(peerId);
-      this.peerConnections.get(peerId)!.pendingCandidates.push(iceCandidate);
-      return;
-    }
-
-    if (!peerInfo.connection.remoteDescription) {
-      // Queue the candidate until remote description is set
-      peerInfo.pendingCandidates.push(iceCandidate);
-      return;
-    }
-
-    try {
-      await peerInfo.connection.addIceCandidate(iceCandidate);
-    } catch (error) {
-      // Per perfect-negotiation, swallow candidate errors when we ignored
-      // the matching offer. Otherwise, surface.
-      if (!peerInfo.ignoreOffer) {
-        console.error(`Failed to add ICE candidate for ${peerId}:`, error);
-      }
-    }
-  }
-
-  /**
-   * Process pending ICE candidates for a peer
-   */
-  private async processPendingCandidates(peerId: string): Promise<void> {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return;
-
-    for (const candidate of peerInfo.pendingCandidates) {
-      try {
-        await peerInfo.connection.addIceCandidate(candidate);
-      } catch (error) {
-        console.error(`Failed to add pending ICE candidate for ${peerId}:`, error);
-      }
-    }
-    peerInfo.pendingCandidates = [];
-  }
-
-  /**
-   * Get the local DTLS fingerprint for a peer connection (from the local SDP).
-   * Returns null if no localDescription is set yet.
-   */
-  getLocalFingerprint(peerId: string): string | null {
-    const info = this.peerConnections.get(peerId);
-    const sdp = info?.connection.localDescription?.sdp;
-    if (!sdp) return null;
-    const m = sdp.match(/^a=fingerprint:(\S+)\s+(\S+)/m);
-    return m ? `${m[1].toLowerCase()} ${m[2].toLowerCase()}` : null;
-  }
-
-  /**
-   * Get the remote DTLS fingerprint for a peer connection (from remote SDP).
-   * Returns null if no remoteDescription is set yet.
-   */
-  getRemoteFingerprint(peerId: string): string | null {
-    const info = this.peerConnections.get(peerId);
-    const sdp = info?.connection.remoteDescription?.sdp;
-    if (!sdp) return null;
-    const m = sdp.match(/^a=fingerprint:(\S+)\s+(\S+)/m);
-    return m ? `${m[1].toLowerCase()} ${m[2].toLowerCase()}` : null;
-  }
-
-  /**
-   * Pin the remote DTLS fingerprint for a peer. Called by VerificationService
-   * when bound-SAS verification succeeds. Subsequent renegotiations whose
-   * remote SDP fingerprint differs are rejected.
-   *
-   * The DTLS connection itself does not change across SDP renegotiations,
-   * so the fingerprint MUST stay constant for the lifetime of the channel.
-   * If the signaling server attempts a MITM by rewriting fingerprints on
-   * a renegotiation, this catches it.
-   */
-  pinRemoteFingerprint(peerId: string, fingerprint: string): void {
-    const info = this.peerConnections.get(peerId);
-    if (!info) return;
-    info.pinnedRemoteFp = fingerprint.toLowerCase();
-    console.log(`Pinned remote fingerprint for ${peerId}`);
-  }
-
-  /**
-   * Verify that the current remote SDP fingerprint matches the pinned one.
-   * Returns true if the invariant holds (or if no pin yet exists).
-   * On violation, fires onFingerprintInvariantViolated and tears down the
-   * connection.
-   */
-  private checkFingerprintInvariant(peerId: string): boolean {
-    const info = this.peerConnections.get(peerId);
-    if (!info?.pinnedRemoteFp) return true;
-    const current = this.getRemoteFingerprint(peerId);
-    if (!current) return true; // no remote desc yet, nothing to check
-    if (current === info.pinnedRemoteFp) return true;
-
-    console.error(
-      `Fingerprint invariant violated for ${peerId}: expected ${info.pinnedRemoteFp}, got ${current}`,
-    );
-    this.emit('onFingerprintInvariantViolated', peerId, info.pinnedRemoteFp, current);
-    this.closePeerConnection(peerId);
+  private checkFingerprint(id: string, p: Peer, sdp: string) {
+    if (!p.fingerprint) return true;
+    const now = dtlsFingerprint(sdp);
+    if (now === p.fingerprint) return true;
+    this.emit('onFingerprintInvariantViolated', id, p.fingerprint, now ?? 'missing or inconsistent');
+    this.fail(id, p, 'The peer’s transport identity changed. Verification has been cleared.');
     return false;
   }
-
-  // ----- Local media track management -----------------------------------
-
-  /**
-   * Add one local track to every existing peer connection (and to any
-   * future ones that get created). The optional stream tag is forwarded
-   * to addTrack so receivers can correlate audio + video into a single
-   * MediaStream on the remote side.
-   *
-   * Triggers negotiationneeded on each peer connection.
-   */
-  addLocalTrack(track: MediaStreamTrack, stream?: MediaStream): void {
-    if (this.localTracks.includes(track)) return;
-    this.localTracks.push(track);
-    if (stream) {
-      this.localStream = stream;
-      this.trackStreams.set(track, stream);
-    }
-    for (const [peerId, info] of this.peerConnections) {
-      try {
-        if (stream) {
-          info.connection.addTrack(track, stream);
-        } else {
-          info.connection.addTrack(track);
-        }
-      } catch (err) {
-        console.warn(`Could not add track to ${peerId}:`, err);
-      }
-    }
-  }
-
-  /**
-   * Convenience: add every track from a MediaStream. Equivalent to calling
-   * addLocalTrack() for each track.
-   */
-  addLocalStream(stream: MediaStream): void {
-    for (const track of stream.getTracks()) {
-      this.addLocalTrack(track, stream);
-    }
-  }
-
-  /**
-   * Stop sharing a single track. Removes it from every peer connection
-   * (which triggers renegotiation) and stops the underlying device.
-   *
-   * Order-of-ops matters: we remove from peer connections BEFORE stopping
-   * tracks, otherwise getSenders().filter(sender.track === track) misses
-   * because stopped tracks may compare unequally on some browsers.
-   */
-  removeLocalTrack(track: MediaStreamTrack): void {
-    const idx = this.localTracks.indexOf(track);
-    if (idx < 0) return;
-    // 1. Remove the matching senders from every peer connection.
-    for (const info of this.peerConnections.values()) {
-      const senders = info.connection.getSenders();
-      for (const sender of senders) {
-        if (sender.track === track) {
-          try {
-            info.connection.removeTrack(sender);
-          } catch (err) {
-            console.warn('removeTrack failed:', err);
-          }
-        }
-      }
-    }
-    // 2. Stop the device-side track.
+  async handleOffer(id: string, sdp: string) {
+    const p = this.getPeer(id), pc = p.pc;
+    p.ignoreOffer = this.localId >= id && (p.makingOffer || pc.signalingState !== 'stable');
+    if (p.ignoreOffer) return;
+    if (!this.checkFingerprint(id, p, sdp)) return;
     try {
-      track.stop();
-    } catch {
-      // ignore
-    }
-    this.localTracks.splice(idx, 1);
-    this.trackStreams.delete(track);
-    if (this.localTracks.length === 0) {
-      this.localStream = null;
-    }
-  }
-
-  /**
-   * Stop sharing every previously-added local track.
-   */
-  removeLocalStream(): void {
-    // Copy because removeLocalTrack mutates the underlying array.
-    for (const track of [...this.localTracks]) {
-      this.removeLocalTrack(track);
-    }
-  }
-
-  /**
-   * Replace the currently-sent video track with a new one, in place,
-   * across every peer connection. Uses RTCRtpSender.replaceTrack which
-   * does NOT trigger renegotiation; the receiver's stream stays bound,
-   * its track id changes underneath, and they see the new feed
-   * seamlessly.
-   *
-   * Returns true if at least one sender was matched (in which case the
-   * caller should not also call addLocalTrack), false if no matching
-   * sender was found (in which case the caller falls back to
-   * remove+add).
-   */
-  replaceLocalVideoTrack(newTrack: MediaStreamTrack): boolean {
-    if (newTrack.kind !== 'video') return false;
-    let matched = false;
-    // Find the existing video track index in localTracks; replace there
-    // so the trackStreams + localStream bookkeeping stays consistent.
-    const oldIndex = this.localTracks.findIndex((t) => t.kind === 'video');
-    if (oldIndex < 0) return false;
-    const oldTrack = this.localTracks[oldIndex];
-    const stream = this.trackStreams.get(oldTrack);
-
-    for (const [peerId, info] of this.peerConnections) {
-      try {
-        const sender = info.connection
-          .getSenders()
-          .find((s) => s.track === oldTrack || s.track?.kind === 'video');
-        if (sender) {
-          // replaceTrack returns a Promise; we don't await per peer
-          // because we want to fire them in parallel. Failures are
-          // logged but non-fatal.
-          sender.replaceTrack(newTrack).catch((err) => {
-            console.warn(`replaceTrack failed for ${peerId}:`, err);
-          });
-          matched = true;
-        }
-      } catch (err) {
-        console.warn(`replaceTrack threw for ${peerId}:`, err);
+      await pc.setRemoteDescription({ type: 'offer', sdp });
+      if (this.peers.get(id) !== p) return;
+      for (const c of p.pending.splice(0)) await pc.addIceCandidate(c);
+      await pc.setLocalDescription();
+      if (this.peers.get(id) === p && pc.localDescription) {
+        await signalingService.sendAnswerTo(id, signalingSdp(pc.localDescription.sdp));
+        this.announce(p);
       }
-    }
-
-    if (matched) {
-      this.localTracks[oldIndex] = newTrack;
-      this.trackStreams.delete(oldTrack);
-      if (stream) this.trackStreams.set(newTrack, stream);
-    }
-    return matched;
+    } catch (e) { this.fail(id, p, e); }
   }
-
-  /**
-   * Get the currently-shared local stream, if any. Useful for self-meter
-   * and self-preview.
-   */
-  getLocalStream(): MediaStream | null {
-    return this.localStream;
-  }
-
-  /**
-   * Send raw bytes (or string) to a specific peer.
-   * @returns true if the data channel was open and the send was issued.
-   */
-  sendTo(peerId: string, data: ArrayBuffer | string): boolean {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo?.dataChannel || peerInfo.dataChannel.readyState !== 'open') {
-      console.error(`Data channel not ready for ${peerId}`);
-      return false;
-    }
-
+  async handleAnswer(id: string, sdp: string) {
+    const p = this.peers.get(id);
+    if (!p) return;
+    if (!this.checkFingerprint(id, p, sdp)) return;
     try {
-      peerInfo.dataChannel.send(data as ArrayBuffer);
-      return true;
-    } catch (error) {
-      console.error(`Failed to send data to ${peerId}:`, error);
-      return false;
+      await p.pc.setRemoteDescription({ type: 'answer', sdp });
+      if (this.peers.get(id) !== p) return;
+      for (const c of p.pending.splice(0)) await p.pc.addIceCandidate(c);
+      this.announce(p);
+    } catch (e) { this.fail(id, p, e); }
+  }
+  async handleIceCandidate(id: string, candidate: string, sdpMid: string | null, sdpMLineIndex: number | null) {
+    const p = this.getPeer(id), c = { candidate, sdpMid, sdpMLineIndex };
+    if (p.ignoreOffer) return;
+    if (!p.pc.remoteDescription) {
+      if (p.pending.length >= 128) { this.fail(id, p, 'Too many pending ICE candidates'); return; }
+      p.pending.push(c); return;
     }
+    try { await p.pc.addIceCandidate(c); } catch (e) { if (!p.ignoreOffer) this.fail(id, p, e); }
+  }
+  getRemoteFingerprint(id: string) { return dtlsFingerprint(this.peers.get(id)?.pc.remoteDescription?.sdp); }
+  pinRemoteFingerprint(id: string, fp: string) {
+    const p = this.peers.get(id);
+    if (p) p.fingerprint = fp;
   }
 
-  /**
-   * Broadcast data to all connected peers with open data channels
-   */
-  broadcast(data: ArrayBuffer | string): { success: string[]; failed: string[] } {
-    const success: string[] = [];
-    const failed: string[] = [];
-
-    for (const [peerId, peerInfo] of this.peerConnections) {
-      if (peerInfo.dataChannel?.readyState === 'open') {
-        try {
-          peerInfo.dataChannel.send(data as ArrayBuffer);
-          success.push(peerId);
-        } catch (error) {
-          console.error(`Failed to send to ${peerId}:`, error);
-          failed.push(peerId);
-        }
-      } else {
-        failed.push(peerId);
-      }
+  // Negotiate an empty sender first. A source track is attached ONLY after the
+  // receiver acknowledges its authenticated mapping and has installed SFrame.
+  private addSlot(p: Peer, source: MediaSourceKind, local: LocalSource) {
+    const secure = p.secure;
+    if (!secure?.ready) return;
+    const previous = p.slots.get(source);
+    if (previous) return this.installTrack(p, source);
+    if ((source === 'screen' || source === 'screen-audio') &&
+        [...this.peers.values()].filter(other => other !== p && other.slots.has(source) && other.secure?.ready).length >= SCREEN_FANOUT) return;
+    const kind = mediaKind(source);
+    const tx = p.pc.addTransceiver(kind, { direction: 'sendonly', streams: [local.stream] });
+    const codec = kind === 'audio' ? 'audio/opus' : 'video/vp8';
+    const codecs = RTCRtpSender.getCapabilities(kind)?.codecs.filter(c => c.mimeType.toLowerCase() === codec);
+    if (!codecs?.length) throw new Error(`Protected ${source} requires ${codec}.`);
+    tx.setCodecPreferences(codecs);
+    const keyId = p.slots.size * 2 + (secure.initiator ? 1 : 2);
+    secure.attach(tx.sender, { direction: 'send', source, keyId });
+    p.slots.set(source, { tx, keyId, mid: null, accepted: false });
+  }
+  private announce(p: Peer) {
+    if (!p.secure?.ready || p.pc.signalingState !== 'stable') return;
+    for (const [source, slot] of p.slots) {
+      const mid = slot.tx.mid;
+      if (!mid || slot.mid === mid) continue;
+      if (slot.mid !== null) throw new Error('Media identifier changed after binding');
+      slot.mid = mid;
+      if (!p.secure.send('data', MEDIA_CONTROL + JSON.stringify(['map', mid, source, slot.keyId])))
+        throw new Error('Could not send protected media mapping');
     }
-
+  }
+  private mediaControl(p: Peer, text: string) {
+    if (text.length > 256 || !p.secure?.ready) throw new Error('Invalid media mapping');
+    const m: unknown = JSON.parse(text);
+    if (!Array.isArray(m) || m.length !== 4) throw new Error('Invalid media mapping');
+    const [op, mid, source, keyId] = m;
+    if (typeof mid !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(mid) || !sources.includes(source) ||
+        !Number.isSafeInteger(keyId) || keyId < 1 || keyId > 32767) throw new Error('Invalid media source or key');
+    if (op === 'map') {
+      if (keyId % 2 === Number(p.secure.initiator) || p.seen.has(keyId) || p.maps.has(mid) ||
+          [...p.maps.values()].some(map => map.source === source)) throw new Error('Media key mapping reused');
+      p.seen.add(keyId); p.maps.set(mid, { mid, source, keyId }); this.bindReceiver(p, mid);
+    } else if (op === 'ack') {
+      const slot = p.slots.get(source);
+      if (!slot || slot.accepted || slot.mid !== mid || slot.keyId !== keyId) throw new Error('Invalid media acknowledgement');
+      slot.accepted = true;
+      this.installTrack(p, source);
+    } else throw new Error('Unknown protected media operation');
+  }
+  private bindReceiver(p: Peer, mid: string) {
+    const map = p.maps.get(mid), event = p.receivers.get(mid);
+    if (!map || !event || p.wired.has(mid) || !p.secure?.ready) return;
+    if (event.track.kind !== mediaKind(map.source)) throw new Error('Protected media kind mismatch');
+    p.secure.attach(event.receiver, { direction: 'receive', source: map.source, keyId: map.keyId });
+    event.track.enabled = true;
+    p.wired.add(mid);
+    if (!p.secure.send('data', MEDIA_CONTROL + JSON.stringify(['ack', mid, map.source, map.keyId])))
+      throw new Error('Failed to acknowledge protected media receiver');
+  }
+  private installTrack(p: Peer, source: MediaSourceKind) {
+    const slot = p.slots.get(source);
+    if (!slot?.accepted || !p.secure?.ready) return;
+    const local = this.tracks.get(source);
+    void slot.tx.sender.replaceTrack(local?.track ?? null).catch(e => {
+      for (const [id, peer] of this.peers) if (p === peer) this.fail(id, p, e);
+    });
+  }
+  addLocalTrack(track: MediaStreamTrack, stream: MediaStream, source: MediaSourceKind) {
+    if (track.kind !== mediaKind(source) || this.tracks.has(source)) throw new Error(`Unexpected or duplicate ${source} track`);
+    const local = { track, stream }; this.tracks.set(source, local);
+    for (const [id, p] of this.peers) { try { this.addSlot(p, source, local); } catch (e) { this.fail(id, p, e); } }
+  }
+  removeLocalTrack(track: MediaStreamTrack) {
+    for (const [source, local] of this.tracks) {
+      if (track !== local.track) continue;
+      this.tracks.delete(source);
+      for (const p of this.peers.values()) this.installTrack(p, source);
+      break;
+    }
+    track.stop();
+  }
+  async replaceCamera(old: MediaStreamTrack, replacement: MediaStreamTrack) {
+    const local = this.tracks.get('camera');
+    if (!local || local.track !== old || replacement.kind !== 'video') throw new Error('Camera source is no longer active');
+    this.tracks.set('camera', { track: replacement, stream: local.stream });
+    await Promise.all([...this.peers].map(async ([id, p]) => {
+      const slot = p.slots.get('camera');
+      if (slot?.accepted) {
+        try { await slot.tx.sender.replaceTrack(replacement); } catch (e) { this.fail(id, p, e); }
+      }
+    }));
+  }
+  sendTo(id: string, data: Payload) { return this.peers.get(id)?.secure?.send('data', data) ?? false; }
+  sendChatTo(id: string, data: string) { return this.peers.get(id)?.secure?.send('chat', data) ?? false; }
+  private fanout(send: (id: string) => boolean) {
+    const success: string[] = [], failed: string[] = [];
+    for (const id of this.getOpenChannels()) (send(id) ? success : failed).push(id);
     return { success, failed };
   }
-
-  /**
-   * Send a chat message to a specific peer over the chat data channel.
-   * @returns true if the channel was open and the send was issued.
-   */
-  sendChatTo(peerId: string, data: string): boolean {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo?.chatChannel || peerInfo.chatChannel.readyState !== 'open') {
-      return false;
+  broadcast(data: Payload) { return this.fanout(id => this.sendTo(id, data)); }
+  broadcastChat(data: string) { return this.fanout(id => this.sendChatTo(id, data)); }
+  getOpenChannels() { return [...this.peers.keys()].filter(id => this.isDataChannelOpen(id)); }
+  isDataChannelOpen(id: string) { return this.peers.get(id)?.secure?.ready === true; }
+  isPeerConnected(id: string) { return ['connected', 'completed'].includes(this.peers.get(id)?.pc.iceConnectionState ?? ''); }
+  get connectedPeerCount() { return [...this.peers.keys()].filter(id => this.isPeerConnected(id)).length; }
+  get hasOpenDataChannels() { return this.getOpenChannels().length > 0; }
+  async getCurrentRoundTripTime(id: string): Promise<number | null> {
+    const pc = this.peers.get(id)?.pc;
+    if (!pc) return null;
+    const stats = await pc.getStats();
+    let rtt: number | null = null;
+    stats.forEach(s => { if (s.type === 'candidate-pair' && typeof s.currentRoundTripTime === 'number' && (rtt === null || s.nominated)) rtt = s.currentRoundTripTime; });
+    return rtt;
+  }
+  getBufferedAmount(id: string) { return this.peers.get(id)?.secure?.bufferedAmount ?? 0; }
+  onBufferedAmountLow(id: string, cb: () => void) { this.peers.get(id)?.secure?.whenWritable(cb); }
+  closePeerConnection(id: string) {
+    const p = this.peers.get(id);
+    if (!p) return;
+    this.peers.delete(id);
+    if (!this.hasOpenDataChannels) {
+      ++this.generation;
+      for (const { track } of this.tracks.values()) track.stop();
+      this.tracks.clear();
     }
-    try {
-      peerInfo.chatChannel.send(data);
-      return true;
-    } catch (error) {
-      console.error(`Failed to send chat to ${peerId}:`, error);
-      return false;
-    }
-  }
-
-  /**
-   * Broadcast a chat message to every peer whose chat channel is open.
-   */
-  broadcastChat(data: string): { success: string[]; failed: string[] } {
-    const success: string[] = [];
-    const failed: string[] = [];
-    for (const [peerId, peerInfo] of this.peerConnections) {
-      if (peerInfo.chatChannel?.readyState === 'open') {
-        try {
-          peerInfo.chatChannel.send(data);
-          success.push(peerId);
-        } catch (error) {
-          console.error(`Failed to broadcast chat to ${peerId}:`, error);
-          failed.push(peerId);
-        }
-      } else {
-        failed.push(peerId);
-      }
-    }
-    return { success, failed };
-  }
-
-  /**
-   * Whether the chat channel is open for a peer.
-   */
-  isChatChannelOpen(peerId: string): boolean {
-    const info = this.peerConnections.get(peerId);
-    return info?.chatChannel?.readyState === 'open';
-  }
-
-  /**
-   * Get all peers with open data channels
-   */
-  getOpenChannels(): string[] {
-    return Array.from(this.peerConnections.entries())
-      .filter(([, info]) => info.dataChannel?.readyState === 'open')
-      .map(([peerId]) => peerId);
-  }
-
-  /**
-   * Get all connected peer IDs
-   */
-  getConnectedPeers(): string[] {
-    return Array.from(this.peerConnections.entries())
-      .filter(([, info]) => {
-        const state = info.connection.iceConnectionState;
-        return state === 'connected' || state === 'completed';
-      })
-      .map(([peerId]) => peerId);
-  }
-
-  /**
-   * Check if a specific peer has an open data channel
-   */
-  isDataChannelOpen(peerId: string): boolean {
-    const peerInfo = this.peerConnections.get(peerId);
-    return peerInfo?.dataChannel?.readyState === 'open' || false;
-  }
-
-  /**
-   * Check if a specific peer is connected
-   */
-  isPeerConnected(peerId: string): boolean {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return false;
-    const state = peerInfo.connection.iceConnectionState;
-    return state === 'connected' || state === 'completed';
-  }
-
-  /**
-   * Estimate the current round-trip time to a peer in seconds, or null
-   * if no fresh sample is available. Pulls from the standard
-   * RTCStatsReport (candidate-pair currentRoundTripTime), which the
-   * underlying RTCPeerConnection maintains automatically while the
-   * connection is active. Used by the watch-party clock-sync code so
-   * we don't have to roll our own ping protocol.
-   *
-   * Returns null on browsers / setups where the stat is unavailable;
-   * callers should fall back to a default (e.g. 100 ms) in that case.
-   */
-  async getCurrentRoundTripTime(peerId: string): Promise<number | null> {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return null;
-    try {
-      const stats = await peerInfo.connection.getStats();
-      let rtt: number | null = null;
-      // Prefer a 'nominated' candidate pair if present (the active
-      // path); otherwise take the first pair with a sample.
-      stats.forEach((report) => {
-        if (report.type !== 'candidate-pair') return;
-        const pair = report as RTCIceCandidatePairStats & { nominated?: boolean };
-        if (typeof pair.currentRoundTripTime !== 'number') return;
-        if (rtt === null || pair.nominated) {
-          rtt = pair.currentRoundTripTime;
-        }
-      });
-      return rtt;
-    } catch {
-      return null;
+    const wasReady = p.secure?.ready;
+    p.secure?.close();
+    p.pc.ontrack = p.pc.onicecandidate = p.pc.ondatachannel = p.pc.oniceconnectionstatechange = p.pc.onnegotiationneeded = null;
+    p.pc.close();
+    if (wasReady) void signalingService.reportConnectionClosed(id).catch(e => console.warn('Could not report peer closure:', e));
+    this.emit('onDataChannelClose', id);
+    this.emit('onPeerDisconnected', id);
+    const a = this.authority;
+    if (a?.creator) this.publishRoster();
+    else if (id === a?.hostId) {
+      this.introductions.clear();
+      this.closeAllConnections();
     }
   }
-
-  /**
-   * Get buffered amount for a specific peer's data channel
-   */
-  getBufferedAmount(peerId: string): number {
-    const peerInfo = this.peerConnections.get(peerId);
-    return peerInfo?.dataChannel?.bufferedAmount ?? 0;
-  }
-
-  /**
-   * Check if buffer is low for all peers (for flow control)
-   */
-  isBufferLow(): boolean {
-    for (const peerInfo of this.peerConnections.values()) {
-      if (peerInfo.dataChannel) {
-        if (peerInfo.dataChannel.bufferedAmount >= peerInfo.dataChannel.bufferedAmountLowThreshold) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  /**
-   * Register a one-shot callback that fires when the given peer's data
-   * channel reaches its bufferedAmountLow threshold. Replaces any prior
-   * one-shot callback for the same peer (the caller is responsible for
-   * pairing each pause with exactly one onBufferedAmountLow registration,
-   * which is the natural shape for chunked-send loops).
-   *
-   * Per-peer rather than global: an earlier global form set the same
-   * callback on every data channel, which meant concurrent sends to two
-   * peers would clobber each other's wakeups and one peer would freeze
-   * forever.
-   */
-  onBufferedAmountLow(peerId: string, callback: () => void): void {
-    const info = this.peerConnections.get(peerId);
-    if (!info?.dataChannel) return;
-    info.dataChannel.onbufferedamountlow = callback;
-  }
-
-  /**
-   * Close connection to a specific peer
-   */
-  closePeerConnection(peerId: string): void {
-    const peerInfo = this.peerConnections.get(peerId);
-    if (!peerInfo) return;
-
-    if (peerInfo.dataChannel) {
-      peerInfo.dataChannel.close();
-    }
-    if (peerInfo.chatChannel) {
-      peerInfo.chatChannel.close();
-    }
-    peerInfo.connection.close();
-    this.peerConnections.delete(peerId);
-  }
-
-  /**
-   * Close all peer connections
-   */
-  closeAllConnections(): void {
-    for (const peerId of this.peerConnections.keys()) {
-      this.closePeerConnection(peerId);
-    }
-  }
-
-  /**
-   * Check if any peer is connected
-   */
-  get hasConnectedPeers(): boolean {
-    return this.getConnectedPeers().length > 0;
-  }
-
-  /**
-   * Check if any data channel is open
-   */
-  get hasOpenDataChannels(): boolean {
-    return this.getOpenChannels().length > 0;
-  }
-
-  /**
-   * Get the number of connected peers
-   */
-  get connectedPeerCount(): number {
-    return this.getConnectedPeers().length;
+  closeAllConnections() { for (const id of [...this.peers.keys()]) this.closePeerConnection(id); }
+  resetRoom() {
+    ++this.generation;
+    this.authority = undefined; this.introductions.clear(); this.revoked.clear(); this.blockedIds.clear(); this.rotation = null;
+    this.closeAllConnections();
+    for (const { track } of this.tracks.values()) track.stop();
+    this.tracks.clear(); this.localId = ''; this.room = '';
   }
 }
-
 export const multiPeerWebRTCService = new MultiPeerWebRTCService();

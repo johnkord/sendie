@@ -51,6 +51,11 @@ const initialConnectionState: ConnectionState = {
   isHostOnlySending: false,
 };
 
+export function roomAllowsFileSender(id: string | null): boolean {
+  const { isHostOnlySending, hostConnectionId } = useAppStore.getState().connection;
+  return !isHostOnlySending || (id !== null && id === hostConnectionId);
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   connection: initialConnectionState,
   
@@ -60,7 +65,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
   
   resetConnection: () =>
-    set({ connection: initialConnectionState, peers: new Map(), queuedFiles: [], broadcastMode: false }),
+    set({ connection: initialConnectionState, peers: new Map(), queuedFiles: [], transfers: [], broadcastMode: false, autoReceive: false }),
 
   // Multi-peer state management
   peers: new Map(),
@@ -81,11 +86,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         peerId,
         status: 'connecting',
         dataChannelOpen: false,
-        publicKeyJwk: null,
-        sasCode: null,
+        safetyCode: null,
         friendlyName: null,
         verification: 'pending',
-        fingerprint: null,
         voiceState: null,
         cameraState: null,
         screenState: null,

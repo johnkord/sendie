@@ -1,22 +1,27 @@
-import type { TransferState } from '../types';
+import type { FileRecipientStatus, FileTransferState } from '../types';
 import { formatFileSize, formatSpeed, calculateETA, calculateProgress, getFileIcon } from '../utils/formatters';
 
 interface TransferProgressProps {
-  transfer: TransferState;
+  transfer: FileTransferState;
   onCancel?: () => void;
 }
 
+const deliveryLabels: Record<FileRecipientStatus, string> = {
+  offered: 'Awaiting consent', sending: 'Sending', 'awaiting-receipt': 'Waiting for receipt',
+  failed: 'Not delivered', declined: 'Declined', cancelled: 'Cancelled', received: 'Received in browser', persisted: 'Saved to file',
+};
+
 export function TransferProgress({ transfer, onCancel }: TransferProgressProps) {
-  const progress = calculateProgress(transfer.bytesTransferred, transfer.fileSize);
+  const progress = transfer.status === 'completed' ? 100 : calculateProgress(transfer.bytesTransferred, transfer.fileSize);
   const eta = calculateETA(transfer.bytesTransferred, transfer.fileSize, transfer.speed);
   const icon = getFileIcon(transfer.fileType);
   
   const isActive = transfer.status === 'transferring' || transfer.status === 'pending';
   const isComplete = transfer.status === 'completed';
-  const isFailed = transfer.status === 'failed' || transfer.status === 'cancelled';
+  const isFailed = transfer.status === 'failed' || transfer.status === 'cancelled' || transfer.status === 'error';
 
   return (
-    <div className={`
+    <div data-testid="file-transfer" className={`
       rounded-xl p-4 border bg-slate-900/40
       ${isComplete ? 'border-emerald-500/30' : isFailed ? 'border-red-500/30' : 'border-slate-700/50'}
     `}>
@@ -78,6 +83,12 @@ export function TransferProgress({ transfer, onCancel }: TransferProgressProps) 
             )}
           </div>
 
+          {transfer.recipients && <ul aria-label="Recipient delivery" className="mt-2 text-xs text-slate-300">
+            {Object.entries(transfer.recipients).map(([id, delivery]) =>
+              <li key={id}>Peer {id.slice(0, 8)}: {deliveryLabels[delivery]}</li>)}
+          </ul>}
+          {isComplete && transfer.direction === 'receive' && transfer.delivery &&
+            <p className="text-xs text-slate-300">{deliveryLabels[transfer.delivery]}</p>}
           {isFailed && transfer.errorMessage && (
             <p className="mt-2 text-xs text-red-300/90 whitespace-pre-wrap break-words">
               {transfer.errorMessage}

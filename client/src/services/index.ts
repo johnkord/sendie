@@ -2,8 +2,6 @@ export { signalingService, SignalingService } from './SignalingService';
 export { multiPeerWebRTCService, MultiPeerWebRTCService } from './MultiPeerWebRTCService';
 export { cryptoService, CryptoService } from './CryptoService';
 export { multiPeerFileTransferService, MultiPeerFileTransferService } from './MultiPeerFileTransferService';
-export { verificationService } from './VerificationService';
-export type { VerificationResult } from './VerificationService';
 export { voiceService } from './VoiceService';
 export { cameraService, MAX_VIDEO_PEERS } from './CameraService';
 export { screenShareService, MAX_SCREEN_PEERS } from './ScreenShareService';

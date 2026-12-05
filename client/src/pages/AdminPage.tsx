@@ -208,13 +208,15 @@ export default function AdminPage() {
                         )}
                       </td>
                       <td className="py-4 text-right">
-                        {!admins.includes(user.discordUserId) && (
+                        {user.canRemove ? (
                           <button
                             onClick={() => removeUser(user.discordUserId)}
                             className="text-red-400 hover:text-red-300 transition-colors px-3 py-1 rounded hover:bg-red-900/30"
                           >
                             Remove
                           </button>
+                        ) : (
+                          <span className="text-sm text-gray-400">Managed by configuration</span>
                         )}
                       </td>
                     </tr>

@@ -1,15 +1,11 @@
 import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
+import { PendingCapture } from './PendingCapture';
 import { useAppStore } from '../stores/appStore';
 import type { DataChannelMessage } from '../types';
 
 /**
  * Screen share service. Mirrors CameraService but uses getDisplayMedia()
  * and is tuned for screen content (text legibility over motion smoothness).
- *
- * v1 implementation, deliberately boring: one encoder per peer via
- * RTCPeerConnection.addTrack. See docs/screen-sharing-proposal.md for the
- * v2/v3 plan (encoded fanout via RTCRtpScriptTransform; WebCodecs +
- * data-channel screen pipe).
  *
  * Tuning highlights:
  *   - contentHint='text' tells the WebRTC stack to use a screen-content
@@ -20,8 +16,8 @@ import type { DataChannelMessage } from '../types';
  *     hall-of-mirrors). Chrome-only; ignored harmlessly elsewhere.
  *   - surfaceSwitching='include' lets the sender hot-swap which tab is
  *     shared without re-prompting. Chrome-only.
- *   - We do NOT request audio from the share. Tab/system audio capture is
- *     Chrome-only and inconsistent; the existing voice path covers mic.
+ *   - If the browser supplies screen audio it gets its own protected source,
+ *     independent of the microphone.
  *
  * Mesh fanout cap: MAX_SCREEN_PEERS limits concurrent shares to what a
  * modern laptop's encoder can sustain. Above this we refuse rather than
@@ -30,9 +26,7 @@ import type { DataChannelMessage } from '../types';
 
 // Encoder-fanout cap. The sharer encodes the screen track once per peer
 // connection (one RTCRtpSender per peer in a mesh, no SFU). Above this
-// many receivers we refuse to start rather than thermally throttle the
-// sender. v2 in the proposal switches to encoded-fanout so this cap can
-// rise dramatically.
+// many receivers we refuse to start rather than thermally throttle the sender.
 export const MAX_SCREEN_PEERS = 4;
 
 export type ScreenShareEvents = {
@@ -43,6 +37,7 @@ export type ScreenShareEvents = {
 
 class ScreenShareService {
   private events: Partial<ScreenShareEvents> = {};
+  private readonly capture = new PendingCapture();
   private localStream: MediaStream | null = null;
   // Per-peer remote screen-share tracks. Tile rendering reads from here
   // via getRemoteStream(peerId).
@@ -58,50 +53,15 @@ class ScreenShareService {
   private trackEndedHandler: (() => void) | null = null;
 
   constructor() {
-    // Buffer of incoming video streams whose owner hasn't yet announced
-    // (via screen-state) which one is the screen share. The announcement
-    // can arrive AFTER ontrack on a slow data channel, so without a
-    // buffer we'd silently drop the screen track and the receiver would
-    // see nothing. Keyed by peerId+streamId; we sweep entries whenever a
-    // screen-state message lands or after ANNOUNCE_BUFFER_TTL_MS to
-    // avoid retaining tracks that turned out to be cameras.
-    const ANNOUNCE_BUFFER_TTL_MS = 5_000;
-    const pendingByPeer: Map<string, Map<string, MediaStream>> = new Map();
-    const sweepPending = (peerId: string, streamId: string) => {
-      setTimeout(() => {
-        pendingByPeer.get(peerId)?.delete(streamId);
-      }, ANNOUNCE_BUFFER_TTL_MS);
-    };
-
-    multiPeerWebRTCService.on('onTrack', (peerId, stream, kind) => {
-      // Audio for an already-claimed screen stream: notify subscribers so
-      // the UI can re-detect audio presence and unhide the mute toggle.
-      // The audio track itself attaches to the same MediaStream natively
-      // (the browser merges by stream id), so the existing <video> just
-      // starts playing it.
-      if (kind === 'audio') {
-        if (this.remoteStreamsByPeer.get(peerId) === stream) {
-          for (const cb of this.streamSubscribers) cb(peerId);
-        }
-        return;
-      }
-      if (kind !== 'video') return;
-      const peer = useAppStore.getState().peers.get(peerId);
-      const announcedScreen = peer?.screenState?.streamId;
-      if (announcedScreen && stream.id === announcedScreen) {
-        this.remoteStreamsByPeer.set(peerId, stream);
-        for (const cb of this.streamSubscribers) cb(peerId);
-        return;
-      }
-      // Unknown stream: buffer briefly. Either a screen-state will land
-      // and claim it, or a screen-state will land in ScreenShareService
-      // and the buffer will time out harmlessly.
-      if (!pendingByPeer.has(peerId)) pendingByPeer.set(peerId, new Map());
-      pendingByPeer.get(peerId)!.set(stream.id, stream);
-      sweepPending(peerId, stream.id);
+    multiPeerWebRTCService.on('onTrack', (peerId, stream, _kind, source) => {
+      if (source !== 'screen' && source !== 'screen-audio') return;
+      // A stable playback stream can hold the two independently authenticated sources.
+      const playback = this.remoteStreamsByPeer.get(peerId) ?? new MediaStream();
+      for (const track of stream.getTracks()) if (!playback.getTrackById(track.id)) playback.addTrack(track);
+      this.remoteStreamsByPeer.set(peerId, playback);
+      for (const cb of this.streamSubscribers) cb(peerId);
     });
     multiPeerWebRTCService.on('onPeerDisconnected', (peerId) => {
-      pendingByPeer.delete(peerId);
       if (this.remoteStreamsByPeer.delete(peerId)) {
         for (const cb of this.streamSubscribers) cb(peerId);
       }
@@ -114,29 +74,11 @@ class ScreenShareService {
         useAppStore.getState().updatePeer(peerId, {
           screenState: { sharing: msg.sharing, streamId: msg.streamId },
         });
-        if (msg.sharing && msg.streamId) {
-          // Promote a buffered stream if the announcement names one we
-          // already received but couldn't classify.
-          const pending = pendingByPeer.get(peerId)?.get(msg.streamId);
-          if (pending) {
-            this.remoteStreamsByPeer.set(peerId, pending);
-            pendingByPeer.get(peerId)!.delete(msg.streamId);
-          }
-          for (const cb of this.streamSubscribers) cb(peerId);
-        }
-        if (!msg.sharing) {
-          if (this.remoteStreamsByPeer.delete(peerId)) {
-            for (const cb of this.streamSubscribers) cb(peerId);
-          }
-        }
+        for (const cb of this.streamSubscribers) cb(peerId);
       } catch {
         // not for us
       }
     });
-    // Re-announce our share to a peer as soon as their data channel
-    // opens. Without this, a late joiner mid-share sees our ontrack but
-    // never gets a screen-state message naming the streamId, so the
-    // pending buffer would time out and the joiner would see nothing.
     multiPeerWebRTCService.on('onDataChannelOpen', (peerId) => {
       if (!this.active) return;
       const msg: DataChannelMessage = {
@@ -248,6 +190,9 @@ class ScreenShareService {
       this.events.onError?.(err);
       throw err;
     }
+    const request = this.capture.begin();
+    if (!request) return;
+    let removePendingListener: (() => void) | undefined;
     try {
       // Cast: TypeScript's lib.dom.d.ts does not yet expose all the
       // DisplayMediaStreamOptions tuning knobs (selfBrowserSurface,
@@ -274,59 +219,43 @@ class ScreenShareService {
         systemAudio: wantAudio ? 'include' : 'exclude',
       } as DisplayMediaStreamOptions;
       const stream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      request.take(stream);
       const [videoTrack] = stream.getVideoTracks();
-      if (!videoTrack) {
-        // Stop any other tracks we might have got back; should not
-        // happen in practice but defensive.
-        for (const t of stream.getTracks()) t.stop();
-        throw new Error('Screen capture returned no video track');
-      }
-      // Pathological race: if the user dismissed the picker right after
-      // accepting it, the returned track can already be in "ended" state
-      // by the time our await unblocks. Clean up and bail rather than
-      // pushing a dead track onto every peer connection.
-      if (videoTrack.readyState === 'ended') {
-        for (const t of stream.getTracks()) t.stop();
-        this.events.onError?.(new Error('Screen share cancelled'));
-        return;
-      }
-      this.localStream = stream;
-      // Tell the encoder this is screen content. Without this, browsers
-      // apply temporal noise reduction tuned for camera feeds, which
-      // smears text. Major impact, single line of code.
+      const audio = stream.getAudioTracks();
+      if (!videoTrack || stream.getVideoTracks().length !== 1 || audio.length > Number(wantAudio))
+        throw new Error('Screen capture returned unexpected tracks.');
+      if (videoTrack.readyState === 'ended') throw new DOMException('Screen share cancelled', 'AbortError');
       videoTrack.contentHint = 'text';
-
-      // The browser surfaces a "Stop sharing" banner that ends the track
-      // when the user clicks it. Bind a one-shot handler so we tear down
-      // peer-side state without waiting for a UI roundtrip.
-      this.trackEndedHandler = () => {
-        this.stop().catch(() => {});
+      const ended = () => {
+        if (this.localStream === stream) void this.stop();
+        else request.discard();
       };
-      videoTrack.addEventListener('ended', this.trackEndedHandler);
-
-      multiPeerWebRTCService.addLocalTrack(videoTrack, stream);
-      // If the user opted into capturing audio in the picker, send that
-      // track too. We attach it to the same MediaStream so the receiver's
-      // <video srcObject={stream}> element plays the audio automatically;
-      // no separate <audio> element required.
-      for (const audioTrack of stream.getAudioTracks()) {
-        // Tab/system audio is high-fidelity content; turn off the
-        // voice-tuned processing the WebRTC stack would otherwise apply.
+      videoTrack.addEventListener('ended', ended);
+      removePendingListener = () => videoTrack.removeEventListener('ended', ended);
+      // Finish asynchronous setup before publishing either part of the share.
+      for (const audioTrack of audio) {
         try {
           await audioTrack.applyConstraints({
             echoCancellation: false,
             noiseSuppression: false,
             autoGainControl: false,
           });
-        } catch {
-          // Browsers vary on which constraints they accept on a
-          // display-media audio track; non-fatal.
+        } catch (err) {
+          console.warn('Screen audio processing preferences were not applied:', err);
         }
-        // Tear down the audio track too if the user clicks the browser
-        // "Stop sharing" banner (which fires 'ended' on the video track
-        // first; we propagate to audio in the trackEndedHandler).
-        multiPeerWebRTCService.addLocalTrack(audioTrack, stream);
       }
+      request.check();
+      if (stream.getTracks().some(track => track.readyState === 'ended'))
+        throw new DOMException('Screen share cancelled', 'AbortError');
+      multiPeerWebRTCService.addLocalTrack(videoTrack, stream, 'screen');
+      if (audio.length) {
+        request.check();
+        multiPeerWebRTCService.addLocalTrack(audio[0], stream, 'screen-audio');
+      }
+      request.commit();
+      this.localStream = stream;
+      this.trackEndedHandler = ended;
+      removePendingListener = undefined;
       this.active = true;
       this.events.onStarted?.();
       this.broadcastState();
@@ -341,6 +270,9 @@ class ScreenShareService {
       }
       this.events.onError?.(err as Error);
       throw err;
+    } finally {
+      removePendingListener?.();
+      request.discard();
     }
   }
 
@@ -348,6 +280,7 @@ class ScreenShareService {
    * Stop sharing the screen and release the capture.
    */
   async stop(): Promise<void> {
+    this.capture.cancel();
     if (!this.active) return;
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {

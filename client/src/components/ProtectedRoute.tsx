@@ -61,7 +61,7 @@ export function ProtectedRoute({ children, requireAdmin = false }: ProtectedRout
           <div className="rounded-xl bg-red-500/10 p-6 border border-red-500/30">
             <h1 className="text-2xl font-bold text-white mb-4">Access denied</h1>
             <p className="text-slate-200 mb-2">Your Discord account is not on the allow-list.</p>
-            <p className="text-slate-500 text-sm mb-6">Contact an administrator for access.</p>
+            <p className="text-slate-500 text-sm mb-6">Ask a Sendie administrator to add your Discord account ID. Usernames can change.</p>
             
             <div className="flex items-center justify-center gap-3 mb-6 p-3 bg-slate-900/40 border border-slate-700/50 rounded-lg">
               {user.avatarUrl && (
@@ -70,6 +70,7 @@ export function ProtectedRoute({ children, requireAdmin = false }: ProtectedRout
               <div className="text-left">
                 <p className="text-white font-medium">{user.displayName}</p>
                 <p className="text-slate-400 text-sm">@{user.username}</p>
+                <p className="text-slate-400 text-sm">Account ID: <code className="select-all">{user.discordId}</code></p>
               </div>
             </div>
             

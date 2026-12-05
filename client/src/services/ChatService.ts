@@ -8,8 +8,7 @@ import { useAppStore } from '../stores/appStore';
  *   - send/broadcast over the dedicated 'chat' data channel
  *
  * Out of scope: persistence beyond the session, markdown rendering,
- * inline previews, search, reactions, typing indicators. All of those
- * are tracked in docs/realtime-av-and-rich-chat-proposal.md.
+ * inline previews, search, reactions and typing indicators.
  *
  * The chat data channel is separate from the file-transfer channel so
  * a multi-MB transfer in flight does not delay typing.
@@ -97,24 +96,24 @@ class ChatService {
   send(body: string, selfLabel: string): ChatMessage | null {
     const trimmed = body.trim();
     if (!trimmed) return null;
-    const truncated = trimmed.length > MAX_MESSAGE_BYTES
-      ? trimmed.slice(0, MAX_MESSAGE_BYTES)
-      : trimmed;
+    if (new TextEncoder().encode(trimmed).length > MAX_MESSAGE_BYTES) throw new Error('Chat messages are limited to 8 KiB of UTF-8 text.');
 
     const wire: WireMessage = {
       type: 'chat',
       id: `${Date.now()}-${this.nextId++}`,
       ts: Date.now(),
-      body: truncated,
+      body: trimmed,
     };
-    multiPeerWebRTCService.broadcastChat(JSON.stringify(wire));
+    const { success, failed } = multiPeerWebRTCService.broadcastChat(JSON.stringify(wire));
+    if (!success.length) throw new Error('Message not sent: there are no confirmed, writable peers.');
+    if (failed.length) throw new Error(`Message was queued for ${success.length} peer(s), but not all recipients.`);
 
     const msg: ChatMessage = {
       id: wire.id,
       ts: wire.ts,
       receivedAt: wire.ts,
       peerId: 'self',
-      body: truncated,
+      body: trimmed,
       fromLabel: selfLabel,
     };
     this.appendMessage(msg);
@@ -147,7 +146,7 @@ class ChatService {
     }
     if (parsed.type !== 'chat') return;
     if (typeof parsed.body !== 'string') return;
-    if (parsed.body.length > MAX_MESSAGE_BYTES) return;
+    if (new TextEncoder().encode(parsed.body).length > MAX_MESSAGE_BYTES) return;
     if (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts)) return;
     if (typeof parsed.id !== 'string' || parsed.id.length > 256) return;
 

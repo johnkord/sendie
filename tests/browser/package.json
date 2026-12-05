@@ -1,0 +1,15 @@
+{
+  "name": "sendie-browser-checks",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "demo": "node run.mjs --open",
+    "smoke": "node run.mjs --launch-smoke",
+    "test": "node run.mjs",
+    "test:audit": "node --test scenarios/admission.test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

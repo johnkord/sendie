@@ -1,0 +1,27 @@
+@baseUrl = http://localhost:5000
+
+### A signed-in, allow-listed account can create a v3 room (otherwise 401/403).
+# Use a cookie-enabled client; do not paste a live cookie or invite into this file.
+# 201: id, secret, protocolVersion: 3. This contains no browser-only invite bearer or peer key.
+POST {{baseUrl}}/api/v3/sessions
+
+### No ID-only lookup; a room's roster is returned only by an admitted JoinSession.
+GET {{baseUrl}}/api/v3/sessions/abcdefghijklmnopqrstuv
+
+### Public v3 SignalR negotiation. Then invoke JoinSession(id, serverSecret, 3).
+# Never send the browser-only bearer to this API. Only the caller of a successful
+# host KickPeer gets the new signaling token in its `admission` result. The host
+# rotates the browser bearer and updates surviving members over authenticated peer channels.
+POST {{baseUrl}}/hubs/v3/signaling/negotiate?negotiateVersion=1
+
+### Public ICE configuration; STUN discovers addresses, it does not relay content.
+# With no Ice section, the original three Google STUN URLs are returned.
+# To replace them in appsettings (up to 16 stun:/stuns: URLs):
+# "Ice": { "StunUrls": ["stun:stun.example.org:3478"] }
+# Or set Ice__StunUrls__0 in the environment. An explicit [] returns []; set
+# Ice__Disabled=true to force host candidates only even across layered configs.
+# Never put long-lived TURN credentials here: this endpoint is public before
+# admission. An operator adding a relay needs a separate, admitted-member-only
+# short-lived TURN credential issuer, quotas, and a tested relay-only path.
+# This release does not supply that service or promise relay connectivity.
+GET {{baseUrl}}/api/ice-servers
