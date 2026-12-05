@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
-import { api, readInvite } from './admission.mjs';
+import { api, readInvite, waitAdmission } from './admission.mjs';
 import {
   assertEncryptedDelta, button, chat, check, confirmed, createRoom, exactDownload, expectDialog,
-  fileOffer, fixtureData, inspected, inviteField, join, markers, protectedMesh, snapshot, twoPeers, unique,
+  fileOffer, fixtureData, inspected, inviteField, join, markers, protectedMesh, snapshot, startPendingCamera, timeout, twoPeers, unique,
   upload, waitCount,
 } from './driver.mjs';
 
@@ -85,14 +85,30 @@ async function accepted(from, to, prepared = fixtureData()) {
   const { name, file, marker } = prepared;
   await markers(from.page, name, marker, [...file.subarray(199, 247)], file.subarray(199, 247).toString('base64'));
   const before = await snapshot(from.page);
-  const [download] = await Promise.all([to.page.waitForEvent('download'),
+  const dialogs = to.dialogs;
+  const [, download] = await Promise.all([
     expectDialog(to, message => message.includes('wants to send you') && message.includes(name)),
+    to.page.waitForEvent('download'),
     fileOffer(from, name, file)]);
   await exactDownload(download, file, name);
-  const transfer = from.page.getByRole('region', { name: 'Active transfers' });
-  await transfer.getByRole('heading', { name }).locator('xpath=../../..').getByText(/Complete|Received in|Delivered|saved by/i).first().waitFor();
+  const row = from.page.getByTestId('file-transfer').filter({ hasText: name });
+  await row.getByRole('list', { name: 'Recipient delivery' }).getByText(/Received in browser/).waitFor();
+  assert.equal(to.dialogs, dialogs + 1, 'each fresh offer requires exactly one consent dialog');
   assertEncryptedDelta(before, await snapshot(from.page), file.length);
   return name;
+}
+
+async function declined(a, b) {
+  const refused = fixtureData(), downloads = b.downloads, dialogs = b.dialogs;
+  await markers(a.page, refused.name, refused.marker);
+  const preRefusal = await snapshot(a.page);
+  await Promise.all([expectDialog(b, t => t.includes('wants to send you') && t.includes(refused.name), false),
+    fileOffer(a, refused.name, refused.file)]);
+  await a.page.getByTestId('file-transfer').filter({ hasText: refused.name }).getByText(/: Declined$/).waitFor();
+  assert.equal(b.dialogs, dialogs + 1);
+  assert.equal(b.downloads, downloads);
+  const postRefusal = await snapshot(a.page);
+  assert.ok(postRefusal.wire.bytes - preRefusal.wire.bytes < 4096, 'declining still sent bulk payload');
 }
 
 async function delivery(d) {
@@ -102,19 +118,42 @@ async function delivery(d) {
   assertEncryptedDelta(before, await snapshot(a.page), text.length);
   await chat(b, [a], unique('reply'));
   check('real chat in both directions; only v3-channel TLS application-data records');
-  const refused = fixtureData();
-  await markers(a.page, refused.name, refused.marker);
-  const preRefusal = await snapshot(a.page);
-  await Promise.all([expectDialog(b, t => t.includes('wants to send you') && t.includes(refused.name), false),
-    fileOffer(a, refused.name, refused.file)]);
-  await a.page.getByText(/Cancelled|declined|refused/i).first().waitFor();
-  assert.equal(b.downloads, 0);
-  const postRefusal = await snapshot(a.page);
-  assert.ok(postRefusal.wire.bytes - preRefusal.wire.bytes < 4096, 'declining still sent bulk payload');
+  await declined(a, b);
   check('refused real file offer: no download, no payload-sized writes');
   await accepted(a, b);
   assert.equal(b.downloads, 1);
   check('accepted file: exact 163,977-byte browser download, consent, sender completion and encrypted wire');
+}
+
+async function reconnect(d) {
+  const { a, b, link } = await twoPeers(d, { interruptGuest: true });
+  await declined(a, b);
+  const since = b.admissions.length, timeOrigin = await b.page.evaluate(() => performance.timeOrigin);
+  const camera = await startPendingCamera(b.page);
+  const oldWorkers = await Promise.all([a, b].map(async e => (await snapshot(e.page)).workers.length));
+
+  await b.page.evaluate(() => window.interruptGuestSignaling());
+  const admission = await waitAdmission(b, readInvite(link, d.origin), since, true, timeout);
+  assert.equal(admission.host, false);
+  assert.equal(await b.page.evaluate(() => performance.timeOrigin), timeOrigin, 'guest reloaded instead of rejoining');
+  await protectedMesh(a, b);
+  for (const [i, e] of [a, b].entries()) {
+    const { workers } = await snapshot(e.page);
+    assert.ok(workers.slice(0, oldWorkers[i]).every(w => w.closed), 'old worker survived interruption');
+    assert.ok(workers.slice(oldWorkers[i]).some(w => w.ready && !w.closed), 'missing fresh protected channel');
+  }
+  await camera.evaluate(permission => permission.grant());
+  await b.page.waitForFunction(permission => permission.track?.readyState === 'ended', camera);
+  await chat(b, [a], unique('rejoined'));
+  await chat(a, [b], unique('reply'));
+  check('initial offer prompted; guest rejoined in the same document, both peers authenticated again and exchanged chat');
+  const name = await accepted(a, b);
+  await b.page.getByTestId('file-transfer').filter({ hasText: name }).getByText('Received in browser', { exact: true }).waitFor();
+  await declined(a, b);
+  await accepted(b, a);
+  assert.equal(b.downloads, 1);
+  assert.ok((await snapshot(a.page)).workers.every(w => !w.media.length), 'stale camera permission shared media');
+  check('fresh file consent, exact downloads and sender receipts in both directions; declined offer delivered nothing');
 }
 
 const presented = (p, values) => p.waitForFunction(wanted => {
@@ -501,7 +540,7 @@ async function teardown(d) {
 }
 
 export const journeys = {
-  admission, delivery, media, watch, mesh,
+  admission, delivery, reconnect, media, watch, mesh,
   'late-media': (d, movie) => lateContent(d, movie, 'media'),
   'late-watch': (d, movie) => lateContent(d, movie, 'watch'),
   'missing-transform': d => capabilityFailure(d, 'missingTransform'),

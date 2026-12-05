@@ -306,8 +306,45 @@ export async function protectedMesh(...endpoints) {
     }
   }
 }
-export async function twoPeers(driver) {
+// Installed only on the reconnecting guest. Refuse resumption of that one socket
+// so SignalR must negotiate and join again, even with stateful reconnect enabled.
+function interruptibleSignaling(hub) {
+  let current, interrupted;
+  window.WebSocket = class extends WebSocket {
+    constructor(url, ...args) {
+      if (url === interrupted) throw new DOMException('Signaling connection interrupted', 'NetworkError');
+      super(url, ...args);
+      if (new URL(this.url).pathname === hub) current = this;
+    }
+  };
+  window.interruptGuestSignaling = () => {
+    if (current?.readyState !== WebSocket.OPEN) throw new Error('Guest signaling is not connected');
+    interrupted = current.url;
+    current.close();
+  };
+}
+
+export async function startPendingCamera(page) {
+  const permission = await page.evaluateHandle(() => {
+    const devices = navigator.mediaDevices, capture = devices.getUserMedia.bind(devices);
+    const pending = { grant: null, track: null };
+    devices.getUserMedia = async options => {
+      devices.getUserMedia = capture;
+      await new Promise(resolve => { pending.grant = resolve; });
+      const stream = await capture(options);
+      [pending.track] = stream.getVideoTracks();
+      return stream;
+    };
+    return pending;
+  });
+  await button(page, 'Start camera').click();
+  await page.waitForFunction(pending => !!pending.grant, permission);
+  return permission;
+}
+
+export async function twoPeers(driver, { interruptGuest = false } = {}) {
   const [a, b] = await Promise.all([driver.peer('host'), driver.peer('guest')]);
+  if (interruptGuest) await b.page.addInitScript(interruptibleSignaling, hub);
   const link = await createRoom(a, driver.origin);
   await join(b, link);
   await protectedMesh(a, b);
