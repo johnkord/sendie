@@ -421,6 +421,28 @@ describe('confirmed bulk file delivery', () => {
     expect(createURL).not.toHaveBeenCalled();
   });
 
+  it('asks again after interruption and ignores a late acceptance for the same peer and wire ID', async () => {
+    const rx = engine(), s = offer(), oldConsent = deferred<boolean>();
+    const freshConsent = deferred<boolean>(), choose = vi.fn(async () => ({ createWritable: writer }));
+    picker(choose);
+    const ask = vi.fn(() => freshConsent.promise).mockImplementationOnce(() => oldConsent.promise);
+    rx.service.setAcceptIncomingFile(ask);
+    rx.emit('alice', s);
+    rx.service.acceptAllFrom('alice');
+    rx.service.interruptTransfers();
+    expect(rx.service.getAllTransfers()).toHaveLength(0);
+
+    rx.emit('alice', s);
+    expect(ask).toHaveBeenCalledTimes(2);
+    oldConsent.resolve(true);
+    await oldConsent.promise;
+    expect(choose).not.toHaveBeenCalled();
+    freshConsent.resolve(false);
+    await vi.waitFor(() => expect(messages('file-decline')).toHaveLength(1));
+    expect(messages('file-accept')).toHaveLength(0);
+    expect(rx.service.getAllTransfers()).toHaveLength(0);
+  });
+
   it('drops stale consent, pre-approval, and pending picker callbacks across room/peer lifetimes', async () => {
     const rx = engine(), s = offer(), consent = deferred<boolean>();
     const ask = vi.fn(() => consent.promise);

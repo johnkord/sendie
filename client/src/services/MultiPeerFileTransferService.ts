@@ -758,16 +758,18 @@ export class MultiPeerFileTransferService {
     this.events.onTransferComplete?.(t.state);
   }
 
+  private cancelIncoming(t: Incoming, notify: boolean): void {
+    this.drop(t);
+    t.state.status = 'cancelled';
+    if (notify) send(t.peer, { type: 'transfer-cancel', fileId: t.offer.fileId });
+    if (t.phase !== 'choosing') this.events.onTransferComplete?.(t.state);
+  }
+
   cancelTransfer(fileId: string): void {
     const out = this.outgoing.get(fileId);
     if (out) this.cancelOutgoing(out, true);
     const inc = this.localIncoming(fileId);
-    if (inc) {
-      this.drop(inc);
-      inc.state.status = 'cancelled';
-      send(inc.peer, { type: 'transfer-cancel', fileId: inc.offer.fileId });
-      this.events.onTransferComplete?.(inc.state);
-    }
+    if (inc) this.cancelIncoming(inc, true);
   }
 
   handlePeerDisconnected(peerId: string): void {
@@ -782,15 +784,20 @@ export class MultiPeerFileTransferService {
     }
   }
 
+  /** Invalidate work and approvals tied to the interrupted channels. The room UI stays mounted. */
+  interruptTransfers(): void {
+    this.lowWaiters.clear();
+    this.resetAcceptances();
+    for (const t of this.outgoing.values()) this.cancelOutgoing(t, false);
+    for (const t of this.incoming.values()) this.cancelIncoming(t, false);
+  }
+
   /** Forget everything belonging to this room. The next room installs its own UI and consent policy. */
   resetRoom(): void {
     this.events = {};
-    this.lowWaiters.clear();
-    this.uiIds.clear();
     this.acceptIncomingFile = deny;
-    this.resetAcceptances();
-    for (const t of this.outgoing.values()) this.cancelOutgoing(t, false);
-    for (const t of this.incoming.values()) this.drop(t);
+    this.interruptTransfers();
+    this.uiIds.clear();
     for (const release of this.downloads.values()) release();
   }
 
