@@ -6,6 +6,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "server", "server", "{DAD03C
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Sendie.Server", "server\Sendie.Server\Sendie.Server.csproj", "{FCF8DCDC-598A-3F84-B73E-EC3D13D56CDD}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Sendie.Server.Tests", "server\Sendie.Server.Tests\Sendie.Server.Tests.csproj", "{98142B8E-3545-43F7-B5D5-F1E334CAED8C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -16,12 +18,17 @@ Global
 		{FCF8DCDC-598A-3F84-B73E-EC3D13D56CDD}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{FCF8DCDC-598A-3F84-B73E-EC3D13D56CDD}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{FCF8DCDC-598A-3F84-B73E-EC3D13D56CDD}.Release|Any CPU.Build.0 = Release|Any CPU
+		{98142B8E-3545-43F7-B5D5-F1E334CAED8C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{98142B8E-3545-43F7-B5D5-F1E334CAED8C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{98142B8E-3545-43F7-B5D5-F1E334CAED8C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{98142B8E-3545-43F7-B5D5-F1E334CAED8C}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{FCF8DCDC-598A-3F84-B73E-EC3D13D56CDD} = {DAD03CFC-D5FA-AC94-41C7-9ABAB326F09E}
+		{98142B8E-3545-43F7-B5D5-F1E334CAED8C} = {DAD03CFC-D5FA-AC94-41C7-9ABAB326F09E}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {344E03F0-3B6A-4E1D-A6CD-394BDC866F37}
