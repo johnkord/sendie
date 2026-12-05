@@ -42,12 +42,12 @@ public class TestAllowListService : IAllowListService
     public bool IsAdmin(string discordUserId) =>
         discordUserId == TestAuthHandler.TestUserId;
 
-    public bool AddUser(string discordUserId, string addedByAdminId) => true;
+    public AllowListChange AddUser(string discordUserId, string addedByAdminId) => AllowListChange.Changed;
 
-    public bool RemoveUser(string discordUserId, string removedByAdminId) => true;
+    public AllowListChange RemoveUser(string discordUserId, string removedByAdminId) => AllowListChange.Changed;
 
     public IReadOnlyList<AllowedUser> GetAllowedUsers() =>
-        new[] { new AllowedUser(TestAuthHandler.TestUserId, DateTime.UtcNow, TestAuthHandler.TestUserId) };
+        new[] { new AllowedUser(TestAuthHandler.TestUserId, DateTime.UtcNow, "config", CanRemove: false) };
 
     public IReadOnlyList<string> GetAdmins() => new[] { TestAuthHandler.TestUserId };
 }

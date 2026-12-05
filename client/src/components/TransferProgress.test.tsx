@@ -77,6 +77,13 @@ describe('TransferProgress', () => {
     expect(screen.getByText('✕ Failed')).toBeInTheDocument();
   });
 
+  it('distinguishes a browser receipt from a recipient that actually saved a file', () => {
+    render(<TransferProgress transfer={{ ...baseTransfer, status: 'completed',
+      recipients: { first: 'received', second: 'persisted' } }}/>);
+    expect(screen.getByText('Peer first: Received in browser')).toBeInTheDocument();
+    expect(screen.getByText('Peer second: Saved to file')).toBeInTheDocument();
+  });
+
   it('should show cancelled status', () => {
     const cancelledTransfer: TransferState = {
       ...baseTransfer,

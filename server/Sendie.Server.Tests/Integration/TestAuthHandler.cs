@@ -9,7 +9,8 @@ namespace Sendie.Server.Tests.Integration;
 public class TestAuthHandler : AuthenticationHandler<AuthenticationSchemeOptions>
 {
     public const string AuthenticationScheme = "TestScheme";
-    public const string TestUserId = "test-user-123";
+    public const string TestUserId = "100000000000000001";
+    public const string OtherUserId = "100000000000000002";
     public const string TestUsername = "TestUser";
 
     public TestAuthHandler(
@@ -22,11 +23,14 @@ public class TestAuthHandler : AuthenticationHandler<AuthenticationSchemeOptions
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
+        var role = Request.Headers["X-Test-Role"].ToString();
+        if (role == "guest") return Task.FromResult(AuthenticateResult.NoResult());
+        var id = role == "not-allowed" ? OtherUserId : TestUserId;
         var claims = new[]
         {
-            new Claim(ClaimTypes.NameIdentifier, TestUserId),
+            new Claim(ClaimTypes.NameIdentifier, id),
             new Claim(ClaimTypes.Name, TestUsername),
-            new Claim("urn:discord:id", TestUserId),
+            new Claim("urn:discord:id", id),
             new Claim("urn:discord:name", TestUsername),
         };
 

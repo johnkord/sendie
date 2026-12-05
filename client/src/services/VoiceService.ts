@@ -1,13 +1,10 @@
 import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
+import { PendingCapture } from './PendingCapture';
 import { useAppStore } from '../stores/appStore';
 import type { DataChannelMessage } from '../types';
 
 /**
- * Voice PoC: minimal service that wraps getUserMedia + the receiving
- * <audio> elements per peer.
- *
- * Out of scope for the PoC: video, screen share, codec config, RED, simulcast,
- * background-tab handling on iOS Safari, TURN. See docs/voice-poc-notes.md.
+ * Owns microphone consent, local levels and per-peer audio playback.
  *
  * What it does:
  *   - start() asks for mic permission, hands the stream to MultiPeerWebRTCService
@@ -34,6 +31,7 @@ export type VoiceEvents = {
 
 class VoiceService {
   private events: Partial<VoiceEvents> = {};
+  private readonly capture = new PendingCapture();
   private localStream: MediaStream | null = null;
   private localAnalyser: AnalyserNode | null = null;
   private localAudioCtx: AudioContext | null = null;
@@ -45,12 +43,17 @@ class VoiceService {
 
   constructor() {
     // Subscribe once for the lifetime of the page.
-    multiPeerWebRTCService.on('onTrack', (peerId, stream, kind) => {
-      if (kind !== 'audio') return;
+    multiPeerWebRTCService.on('onTrack', (peerId, stream, _kind, source) => {
+      if (source !== 'mic') return;
       this.attachRemoteAudio(peerId, stream);
     });
     multiPeerWebRTCService.on('onPeerDisconnected', (peerId) => {
       this.detachRemoteAudio(peerId);
+    });
+    multiPeerWebRTCService.on('onDataChannelOpen', peerId => {
+      if (this.active) multiPeerWebRTCService.sendTo(peerId, JSON.stringify({
+        type: 'voice-state', sharing: true, muted: this.isMuted(),
+      } satisfies DataChannelMessage));
     });
     // Listen for inbound voice-state messages so the local UI can show
     // 'sharing' / 'muted' indicators on remote tiles. The mute itself is
@@ -102,6 +105,8 @@ class VoiceService {
    */
   async start(): Promise<void> {
     if (this.active) return;
+    const request = this.capture.begin();
+    if (!request) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -110,10 +115,13 @@ class VoiceService {
           autoGainControl: true,
         },
       });
+      request.take(stream);
+      const [track] = stream.getAudioTracks();
+      if (stream.getTracks().length !== 1 || !track || track.readyState === 'ended')
+        throw new Error('The microphone did not return a single live audio track.');
+      multiPeerWebRTCService.addLocalTrack(track, stream, 'mic');
+      request.commit();
       this.localStream = stream;
-      for (const track of stream.getAudioTracks()) {
-        multiPeerWebRTCService.addLocalTrack(track, stream);
-      }
 
       // Self-meter: AnalyserNode on the local stream.
       try {
@@ -134,6 +142,8 @@ class VoiceService {
     } catch (err) {
       this.events.onError?.(err as Error);
       throw err;
+    } finally {
+      request.discard();
     }
   }
 
@@ -141,6 +151,7 @@ class VoiceService {
    * Stop sharing audio with peers and release the mic.
    */
   async stop(): Promise<void> {
+    this.capture.cancel();
     if (!this.active) return;
     if (this.localStream) {
       for (const track of this.localStream.getAudioTracks()) {
@@ -148,18 +159,14 @@ class VoiceService {
       }
     }
     this.localStream = null;
-    if (this.localAudioCtx) {
-      try {
-        await this.localAudioCtx.close();
-      } catch {
-        // ignore
-      }
-      this.localAudioCtx = null;
-    }
+    const previousContext = this.localAudioCtx;
+    this.localAudioCtx = null;
     this.localAnalyser = null;
     this.active = false;
     this.events.onStopped?.();
     this.broadcastState();
+    if (previousContext && previousContext.state !== 'closed')
+      await previousContext.close().catch(e => console.warn('Microphone meter shutdown failed:', e));
   }
 
   /**

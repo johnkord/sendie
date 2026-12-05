@@ -47,12 +47,6 @@ public enum RateLimitPolicy
     IceCandidate,
 
     /// <summary>
-    /// GET /api/sessions/{id}: 60 per minute per IP. Stops abuse of the
-    /// public lookup endpoint as a presence oracle.
-    /// </summary>
-    SessionLookup,
-
-    /// <summary>
     /// Reports of established/closed P2P pairs from clients. Limits
     /// abusive ReportConnectionEstablished spam used to extend session TTL.
     /// </summary>

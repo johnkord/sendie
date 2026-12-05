@@ -6,11 +6,9 @@ import { formatFileSize } from '../utils/formatters';
 
 /**
  * Watch-party panel: lets one peer host a synced playback session and
- * everyone else join with their local copy of the same media file.
+ * everyone else join with a local copy or accept a forwarded file.
  *
- * Implementation of slice 1 from
- * docs/synced-media-playback-proposal.md. Drag-drop / click to load a
- * local file. Host gets play / pause / seek controls; followers see a
+ * The host gets play / pause / seek controls; followers see a
  * passive video player that converges on the host's timeline via
  * WatchPartyService's drift loop.
  */
@@ -321,6 +319,7 @@ function WatchPartyPlayer({ state, peers, onLeave }: PlayerProps) {
     el.addEventListener('volumechange', onVolumeChange);
     el.addEventListener('error', onError);
     el.addEventListener('loadeddata', onLoadedData);
+    setPaused(el.paused);
     onVolumeChange();
     return () => {
       el.removeEventListener('play', onPlay);
@@ -624,6 +623,7 @@ function WatchPartyPlayer({ state, peers, onLeave }: PlayerProps) {
       {isHost && state.mediaDuration > 0 && (
         <HostControls
           duration={state.mediaDuration}
+          paused={paused}
           videoRef={videoRef}
           playbackRate={playbackRate}
           onPlay={handlePlay}
@@ -642,6 +642,7 @@ function WatchPartyPlayer({ state, peers, onLeave }: PlayerProps) {
 
 interface HostControlsProps {
   duration: number;
+  paused: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   playbackRate: number;
   onPlay: () => void;
@@ -652,8 +653,7 @@ interface HostControlsProps {
   selfPeerId: string | null;
 }
 
-function HostControls({ duration, videoRef, playbackRate, onPlay, onPause, onSeek, onRate, peers, selfPeerId }: HostControlsProps) {
-  const [paused, setPaused] = useState(true);
+function HostControls({ duration, paused, videoRef, playbackRate, onPlay, onPause, onSeek, onRate, peers, selfPeerId }: HostControlsProps) {
   const [time, setTime] = useState(0);
   // Friendly-name lookup for the per-peer dot tooltips on the
   // seekbar. Mirrors PeerStrip's labelFor.
@@ -666,15 +666,10 @@ function HostControls({ duration, videoRef, playbackRate, onPlay, onPause, onSee
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    const onPlay = () => setPaused(false);
-    const onPause = () => setPaused(true);
     const onTime = () => setTime(el.currentTime);
-    el.addEventListener('play', onPlay);
-    el.addEventListener('pause', onPause);
     el.addEventListener('timeupdate', onTime);
+    onTime();
     return () => {
-      el.removeEventListener('play', onPlay);
-      el.removeEventListener('pause', onPause);
       el.removeEventListener('timeupdate', onTime);
     };
   }, [videoRef]);

@@ -1,0 +1,48 @@
+services:
+  gateway:
+    image: ${SENDIE_GATEWAY_IMAGE:?verified local image ID required}
+    pull_policy: never
+    user: "${SENDIE_UID:?non-root TLS key owner required}:${SENDIE_GID:?}"
+    environment:
+      SENDIE_HOST: ${SENDIE_HOST:?}
+      SENDIE_PORT: ${SENDIE_PORT:?}
+    ports:
+      - target: ${SENDIE_PORT:?}
+        published: "${SENDIE_PORT:?}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run/sendie:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    volumes:
+      - ${SENDIE_TLS_DIR:?}/chain.pem:/run/sendie-tls/chain.pem:ro
+      - ${SENDIE_TLS_DIR:?}/key.pem:/run/sendie-tls/key.pem:ro
+      - ${SENDIE_TLS_DIR:?}/ca.pem:/run/sendie-tls/ca.pem:ro
+    networks: [edge]
+  server:
+    image: ${SENDIE_SERVER_IMAGE:?verified local image ID required}
+    pull_policy: never
+    # No server-published port, separate address, or alternate HTTP origin.
+    network_mode: service:gateway
+    env_file:
+      - path: ${SENDIE_SERVER_ENV:?explicit server environment file required}
+        format: raw
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://127.0.0.1:8080
+      AllowedHosts: ${SENDIE_HOST:?}
+      DOTNET_EnableDiagnostics: "0"
+      TMPDIR: /run/sendie
+    volumes: [server-data:/app/data]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run/sendie:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+
+networks:
+  edge:
+    driver: bridge
+    enable_ipv6: false
+volumes:
+  server-data:

@@ -24,6 +24,7 @@ export function ChatPanel() {
     () => chatService.getMessages(),
   );
   const [draft, setDraft] = useState('');
+  const [error, setError] = useState('');
   const [unread, setUnread] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -67,7 +68,10 @@ export function ChatPanel() {
   }, [open]);
 
   const handleSend = useCallback(() => {
-    const sent = chatService.send(draft, localFriendlyName);
+    setError('');
+    let sent: ChatMessage | null;
+    try { sent = chatService.send(draft, localFriendlyName); }
+    catch (e) { setError(e instanceof Error ? e.message : 'Message not sent'); return; }
     if (sent) {
       setMessages([...chatService.getMessages()]);
       setDraft('');
@@ -121,8 +125,9 @@ export function ChatPanel() {
               messages.map((m) => <MessageRow key={m.id} msg={m} />)
             )}
           </div>
+          {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
           <div className="mt-2 flex gap-2">
-            <textarea
+            <textarea aria-label="Message to confirmed peers"
               ref={inputRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}

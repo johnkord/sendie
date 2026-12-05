@@ -1,13 +1,20 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.AspNetCore.DataProtection;
 using Sendie.Server.Models;
 
 namespace Sendie.Server.Services;
 
-public class SessionService : ISessionService
+public class SessionService : ISessionService, IDisposable
 {
+    // Keep the invite grant outside mutable TTL/roster snapshots: a stale
+    // metadata update must never be able to restore a revoked invitation.
+    private sealed class Admission(byte[] hash)
+    {
+        public readonly SemaphoreSlim Order = new(1);
+        public byte[] Hash = hash;
+    }
+    private readonly ConcurrentDictionary<string, Admission> _admissions = new();
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly ConcurrentDictionary<string, List<Peer>> _sessionPeers = new();
     private readonly ConcurrentDictionary<string, string> _connectionToUserId = new();  // ConnectionId -> UserId mapping
@@ -15,11 +22,11 @@ public class SessionService : ISessionService
     // ConcurrentDictionary as a set so concurrent writers cannot corrupt
     // internal state (HashSet is not thread-safe).
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<(string A, string B), byte>> _pairs = new();
-    private readonly Timer _cleanupTimer;
+    private readonly TimeProvider _clock;
+    private readonly ITimer _cleanupTimer;
+    private DateTime UtcNow => _clock.GetUtcNow().UtcDateTime;
     private readonly ILogger<SessionService>? _logger;
-    // Phase 6.1 (audit C4): pepper used to HMAC join secrets before storing
-    // them. Derived once at startup from a Data Protection secret so it
-    // survives restart but is never written to user-managed config.
+    // Rooms and their HMAC key all expire when this process exits.
     private readonly byte[] _secretPepper;
 
     // Session TTL configuration
@@ -29,28 +36,20 @@ public class SessionService : ISessionService
     private readonly TimeSpan _hostGracePeriod = TimeSpan.FromMinutes(30);              // Grace period after host disconnects
     private readonly TimeSpan _emptyTimeout = TimeSpan.FromMinutes(5);
 
-    public SessionService(IDataProtectionProvider dataProtection, ILogger<SessionService>? logger = null)
+    public SessionService(ILogger<SessionService> logger) : this(logger, RandomNumberGenerator.GetBytes(32))
     {
-        _logger = logger;
-        // Derive a pepper from Data Protection. Protect/Unprotect is keyed
-        // off the persisted Data Protection keyring, so the same pepper
-        // is recovered across restarts without us managing a separate secret.
-        var protector = dataProtection.CreateProtector("Sendie.SessionSecretPepper.v1");
-        var seed = Encoding.UTF8.GetBytes("sendie/session-secret-pepper/v1");
-        _secretPepper = protector.Protect(seed);
-        // Cleanup expired sessions every minute (more frequent for empty session cleanup)
-        _cleanupTimer = new Timer(CleanupExpiredSessions, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
     // Test-friendly constructor: deterministic pepper provided by the test
     // so we don't have to wire Data Protection into unit tests. Public so
     // the test project (no InternalsVisibleTo on this assembly) can reach it.
     // Do not call from production code; the DI-friendly ctor above does.
-    public SessionService(ILogger<SessionService>? logger, byte[] testPepper)
+    public SessionService(ILogger<SessionService>? logger, byte[] testPepper, TimeProvider? clock = null)
     {
         _logger = logger;
         _secretPepper = testPepper;
-        _cleanupTimer = new Timer(CleanupExpiredSessions, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        _clock = clock ?? TimeProvider.System;
+        _cleanupTimer = _clock.CreateTimer(CleanupExpiredSessions, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
     public const int DefaultMaxPeers = 10;
@@ -61,12 +60,12 @@ public class SessionService : ISessionService
         // Clamp maxPeers to valid range
         maxPeers = Math.Clamp(maxPeers, 2, AbsoluteMaxPeers);
 
-        var id = GenerateSessionId();
+        var id = GenerateUrlSafeRandom(16);
         // 16 random bytes (128 bits) of secret material. URL-safe base64,
         // exactly 22 chars after stripping padding — same shape as the ID.
         var secret = GenerateUrlSafeRandom(16);
-        var secretHash = ComputeSecretHash(id, secret);
-        var now = DateTime.UtcNow;
+        var secretHash = ComputeSecretHashBytes(id, secret);
+        var now = UtcNow;
 
         // Session starts with host-disconnected TTL; will extend to 24h when host joins
         var session = new Session(
@@ -78,12 +77,12 @@ public class SessionService : ISessionService
             IsLocked: false,
             CreatorUserId: creatorUserId,  // Set at creation time from authenticated user
             IsHostConnected: false,
-            HostLastSeen: null,
-            SecretHash: secretHash
+            HostLastSeen: null
         );
 
         _sessions[id] = session;
         _sessionPeers[id] = new List<Peer>();
+        _admissions[id] = new Admission(secretHash);
 
         _logger?.LogInformation("Session {SessionId} created by user {UserId}, initial absolute max: {MaxTtl}h",
             id, creatorUserId, _absoluteMaxTtlHostDisconnected.TotalHours);
@@ -102,18 +101,30 @@ public class SessionService : ISessionService
 
     public bool ValidateSecret(string sessionId, string? candidateSecret)
     {
-        if (string.IsNullOrEmpty(candidateSecret)) return false;
-        if (!_sessions.TryGetValue(sessionId, out var session)) return false;
-        if (string.IsNullOrEmpty(session.SecretHash)) return false;
-
-        var expected = Convert.FromBase64String(session.SecretHash);
-        var actual = ComputeSecretHashBytes(sessionId, candidateSecret);
-        return CryptographicOperations.FixedTimeEquals(expected, actual);
+        return RoomProtocol.IsToken(candidateSecret) && _admissions.TryGetValue(sessionId, out var grant) &&
+            CryptographicOperations.FixedTimeEquals(grant.Hash, ComputeSecretHashBytes(sessionId, candidateSecret!));
     }
 
-    private string ComputeSecretHash(string sessionId, string secret)
+    public async Task<T> InRoomAsync<T>(string sessionId, T missing, Func<Task<T>> operation)
     {
-        return Convert.ToBase64String(ComputeSecretHashBytes(sessionId, secret));
+        if (!_admissions.TryGetValue(sessionId, out var grant)) return missing;
+        await grant.Order.WaitAsync();
+        try
+        {
+            return GetSession(sessionId) is null ? missing : await operation();
+        }
+        finally
+        {
+            grant.Order.Release();
+        }
+    }
+
+    // Called inside InRoomAsync together with removal and targeted delivery.
+    public string RotateInvite(string sessionId)
+    {
+        var secret = GenerateUrlSafeRandom(16);
+        _admissions[sessionId].Hash = ComputeSecretHashBytes(sessionId, secret);
+        return secret;
     }
 
     private byte[] ComputeSecretHashBytes(string sessionId, string secret)
@@ -139,12 +150,17 @@ public class SessionService : ISessionService
     {
         if (_sessions.TryGetValue(id, out var session))
         {
-            var now = DateTime.UtcNow;
+            var now = UtcNow;
 
             // Calculate the effective absolute max based on host connection state
             var effectiveAbsoluteMax = GetEffectiveAbsoluteMax(session);
 
-            // Never expire while peers are actively connected P2P
+            // Active pairs may renew the idle timeout, never the absolute lifetime.
+            if (now >= effectiveAbsoluteMax)
+            {
+                RemoveSession(id);
+                return null;
+            }
             if (session.ConnectedPeerPairs > 0)
             {
                 // Session is "alive" - extend TTL automatically
@@ -165,15 +181,6 @@ public class SessionService : ISessionService
 
                 var peerCount = _sessionPeers.TryGetValue(id, out var peers) ? peers.Count : 0;
                 return extended with { PeerCount = peerCount };
-            }
-
-            // Check if session has exceeded effective absolute max (hard limit)
-            if (now > effectiveAbsoluteMax)
-            {
-                _logger?.LogInformation("Session {SessionId} expired (absolute max exceeded, host connected: {HostConnected})",
-                    id, session.IsHostConnected);
-                RemoveSession(id);
-                return null;
             }
 
             // Check normal expiration
@@ -215,7 +222,9 @@ public class SessionService : ISessionService
 
             // Use the later of: grace period expiry or original 4-hour max
             // This prevents the session from expiring sooner than expected if host leaves early
-            return graceExpiry > originalMax ? graceExpiry : originalMax;
+            var deadline = graceExpiry > originalMax ? graceExpiry : originalMax;
+            var hardLimit = session.CreatedAt.Add(_absoluteMaxTtlHostConnected);
+            return deadline < hardLimit ? deadline : hardLimit;
         }
         else
         {
@@ -247,7 +256,7 @@ public class SessionService : ISessionService
         if (!_sessions.TryGetValue(sessionId, out var session))
             return null;
 
-        var now = DateTime.UtcNow;
+        var now = UtcNow;
 
         // Check absolute expiration
         if (now > session.AbsoluteExpiresAt)
@@ -365,7 +374,7 @@ public class SessionService : ISessionService
         if (_sessions.TryGetValue(sessionId, out var session))
         {
             var effectiveAbsoluteMax = GetEffectiveAbsoluteMax(session);
-            var newExpiry = DateTime.UtcNow.Add(_baseTtl);
+            var newExpiry = UtcNow.Add(_baseTtl);
             // Don't exceed effective absolute maximum
             if (newExpiry > effectiveAbsoluteMax)
             {
@@ -388,7 +397,7 @@ public class SessionService : ISessionService
             // Only mark empty if not already marked and no active P2P connections
             if (session.EmptySince == null && session.ConnectedPeerPairs == 0)
             {
-                var now = DateTime.UtcNow;
+                var now = UtcNow;
                 var emptyExpiry = now.Add(_emptyTimeout);
                 // Use the earlier of empty expiry or current expiry
                 var newExpiry = emptyExpiry < session.ExpiresAt ? emptyExpiry : session.ExpiresAt;
@@ -409,7 +418,7 @@ public class SessionService : ISessionService
             if (session.EmptySince != null)
             {
                 // Restore TTL when session becomes non-empty
-                var newExpiry = DateTime.UtcNow.Add(_baseTtl);
+                var newExpiry = UtcNow.Add(_baseTtl);
                 if (newExpiry > session.AbsoluteExpiresAt)
                 {
                     newExpiry = session.AbsoluteExpiresAt;
@@ -485,52 +494,35 @@ public class SessionService : ISessionService
     private void RemoveSession(string id)
     {
         _sessions.TryRemove(id, out _);
-        _sessionPeers.TryRemove(id, out _);
+        if (_sessionPeers.TryRemove(id, out var peers))
+        {
+            foreach (var peer in peers)
+                _connectionToUserId.TryRemove(peer.ConnectionId, out _);
+        }
         _pairs.TryRemove(id, out _);
+        _admissions.TryRemove(id, out _);
     }
 
     private void CleanupExpiredSessions(object? state)
     {
-        var now = DateTime.UtcNow;
-        var expiredIds = _sessions
-            .Where(kvp =>
-            {
-                var session = kvp.Value;
-                var effectiveAbsoluteMax = GetEffectiveAbsoluteMax(session);
-
-                // Don't expire sessions with active P2P connections (unless past absolute max)
-                if (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now)
-                    return true;
-
-                // Always expire past effective absolute max (considers host connection state)
-                if (effectiveAbsoluteMax < now)
-                    return true;
-
-                return false;
-            })
-            .Select(kvp => kvp.Key)
-            .ToList();
-
-        foreach (var id in expiredIds)
+        var now = UtcNow;
+        foreach (var (id, grant) in _admissions)
         {
-            _logger?.LogInformation("Cleaning up expired session {SessionId}", id);
-            RemoveSession(id);
+            if (!grant.Order.Wait(0)) continue;
+            try
+            {
+                if (_sessions.TryGetValue(id, out var session) &&
+                    (GetEffectiveAbsoluteMax(session) <= now || (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now)))
+                    RemoveSession(id);
+            }
+            finally
+            {
+                grant.Order.Release();
+            }
         }
     }
 
-    private static string GenerateSessionId()
-    {
-        // Generate a cryptographically secure, URL-safe session ID
-        // 16 bytes = 128 bits of entropy, sufficient to prevent brute-force attacks
-        // Per OWASP guidelines: use CSPRNG with at least 128 bits of entropy
-        var bytes = RandomNumberGenerator.GetBytes(16);
-
-        // Convert to URL-safe base64 (no padding, replace +/ with -_)
-        return Convert.ToBase64String(bytes)
-            .Replace("+", "-")
-            .Replace("/", "_")
-            .TrimEnd('=');
-    }
+    public void Dispose() => _cleanupTimer.Dispose();
 
     // ============================================
     // Session Control (Host Powers)
@@ -699,7 +691,10 @@ public class SessionService : ISessionService
         if (session.CreatorUserId != userId)
             return;
 
-        var now = DateTime.UtcNow;
+        // A second tab of the creator may still be admitted after this one leaves.
+        if (!isConnecting && GetHostConnectionId(sessionId) != null) return;
+
+        var now = UtcNow;
 
         if (isConnecting)
         {
@@ -726,21 +721,12 @@ public class SessionService : ISessionService
         else
         {
             // Host is disconnecting - record last seen time and recalculate TTL
-            var newHostLastSeen = now;
-            var graceExpiry = newHostLastSeen.Add(_hostGracePeriod);
-            var originalMax = session.CreatedAt.Add(_absoluteMaxTtlHostDisconnected);
-            var newAbsoluteMax = graceExpiry > originalMax ? graceExpiry : originalMax;
-
-            _sessions[sessionId] = session with
-            {
-                IsHostConnected = false,
-                HostLastSeen = newHostLastSeen,
-                AbsoluteExpiresAt = newAbsoluteMax
-            };
+            var disconnected = session with { IsHostConnected = false, HostLastSeen = now };
+            var newAbsoluteMax = GetEffectiveAbsoluteMax(disconnected);
+            _sessions[sessionId] = disconnected with { AbsoluteExpiresAt = newAbsoluteMax };
 
             _logger?.LogInformation(
-                "Host disconnected from session {SessionId}. Grace period until {GraceExpiry}, absolute max: {AbsoluteMax}",
-                sessionId, graceExpiry, newAbsoluteMax);
+                "Host disconnected from session {SessionId}. Absolute max: {AbsoluteMax}", sessionId, newAbsoluteMax);
         }
     }
 }

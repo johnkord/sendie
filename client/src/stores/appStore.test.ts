@@ -94,13 +94,13 @@ describe('appStore', () => {
       addPeer('peer-123');
       updatePeer('peer-123', { 
         status: 'connected',
-        sasCode: 'apple-banana-cherry-delta'
+        safetyCode: 'optional-comparison'
       });
       
       const state = useAppStore.getState();
       const peer = state.peers.get('peer-123');
       expect(peer?.status).toBe('connected');
-      expect(peer?.sasCode).toBe('apple-banana-cherry-delta');
+      expect(peer?.safetyCode).toBe('optional-comparison');
     });
 
     it('should remove a peer', () => {

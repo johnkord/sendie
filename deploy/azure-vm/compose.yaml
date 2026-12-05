@@ -1,0 +1,77 @@
+name: ${SENDIE_PROJECT:?explicit project required}
+services:
+  gateway:
+    profiles: [signed-start]
+    image: ${SENDIE_GATEWAY_IMAGE:?verified ACR digest required}
+    platform: linux/amd64
+    pull_policy: never
+    user: "65532:65532"
+    labels:
+      com.sendie.target: ${SENDIE_TARGET:?verified target required}
+    environment:
+      SENDIE_HOST: ${SENDIE_HOST:?verified hostname required}
+      SENDIE_PORT: "443"
+    ports:
+      - target: 443
+        published: "443"
+        host_ip: ${SENDIE_HTTPS_BIND:?explicit HTTPS bind address required}
+        protocol: tcp
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run/sendie:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    volumes:
+      - type: bind
+        source: ${SENDIE_TLS_DIR:?explicit TLS directory required}/chain.pem
+        target: /run/sendie-tls/chain.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SENDIE_TLS_DIR:?}/key.pem
+        target: /run/sendie-tls/key.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SENDIE_TLS_DIR:?}/ca.pem
+        target: /run/sendie-tls/ca.pem
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [edge]
+    restart: "no"
+  server:
+    profiles: [signed-start]
+    image: ${SENDIE_SERVER_IMAGE:?verified ACR digest required}
+    platform: linux/amd64
+    pull_policy: never
+    network_mode: service:gateway
+    user: "1654:1654"
+    env_file:
+      - path: ${SENDIE_SERVER_ENV:?explicit raw server environment required}
+        format: raw
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://127.0.0.1:8080
+      AllowedHosts: ${SENDIE_HOST:?verified hostname required}
+      DOTNET_EnableDiagnostics: "0"
+      TMPDIR: /run/sendie
+    volumes:
+      - type: volume
+        source: server-data
+        target: /app/data
+        volume: {nocopy: true}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/run/sendie:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+    restart: "no"
+
+networks:
+  edge:
+    driver: bridge
+    enable_ipv6: false
+volumes:
+  server-data:
+    name: ${SENDIE_DATA_VOLUME:?explicit existing volume required}
+    external: true

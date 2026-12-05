@@ -19,6 +19,10 @@ public interface ISessionService
     /// secrets, or hash mismatch.
     /// </summary>
     bool ValidateSecret(string sessionId, string? candidateSecret);
+    // Serialize admission, moderation, group updates and notifications per room.
+    // An unknown/expired ID never allocates a gate or reveals room metadata.
+    Task<T> InRoomAsync<T>(string sessionId, T missing, Func<Task<T>> operation);
+    string RotateInvite(string sessionId);
     Peer? AddPeerToSession(string sessionId, string connectionId);
     Peer? AddPeerToSession(string sessionId, string connectionId, string? userId);  // Overload with user tracking
     void RemovePeerFromSession(string sessionId, string connectionId);

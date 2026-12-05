@@ -2,6 +2,8 @@ import { useState, useCallback, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import type { SessionCreationResponse } from '../types';
 import { UserHeader, Footer } from '../components';
+import { isRoomToken, ROOM_PROTOCOL_VERSION } from '../services/SignalingService';
+import { createHostInvite, invitePath, readInvite } from '../services/roomInvite';
 
 /**
  * Parse rate limit error from response or error message.
@@ -27,7 +29,7 @@ export default function HomePage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [loading, setLoading] = useState(false);
-  const [joinSessionId, setJoinSessionId] = useState('');
+  const [invite, setInvite] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [rateLimitRetry, setRateLimitRetry] = useState<number | null>(null);
   const [showHowItWorks, setShowHowItWorks] = useState(false);
@@ -48,7 +50,7 @@ export default function HomePage() {
     setRateLimitRetry(null);
 
     try {
-      const response = await fetch('/api/sessions', {
+      const response = await fetch('/api/v3/sessions', {
         method: 'POST',
       });
 
@@ -63,14 +65,11 @@ export default function HomePage() {
         throw new Error('Failed to create session');
       }
 
-      // Phase 6.1 (audit C4): the response now includes a one-time join
-      // secret. Stash it in the URL fragment so the page reads it the
-      // same way for hosts and joiners. Fragments never go to the server
-      // in HTTP requests, so reloads, refreshes, and bookmarks all keep
-      // the secret client-side only.
-      const session: SessionCreationResponse = await response.json();
-      const fragment = session.secret ? `#k=${session.secret}` : '';
-      navigate(`/s/${session.id}${fragment}`);
+      const session: SessionCreationResponse & { protocolVersion: number } = await response.json();
+      if (session?.protocolVersion !== ROOM_PROTOCOL_VERSION || !isRoomToken(session.id) || !isRoomToken(session.secret)) {
+        throw new Error('The server did not return a valid Sendie room.');
+      }
+      navigate(invitePath(session.id, await createHostInvite(session.id, session.secret)));
     } catch (err) {
       const rateLimit = parseRateLimitError(undefined, err instanceof Error ? err : undefined);
       if (rateLimit) {
@@ -84,49 +83,29 @@ export default function HomePage() {
     }
   }, [navigate]);
 
-  const handleJoinSession = useCallback(async (e: React.FormEvent) => {
+  const handleJoinSession = useCallback((e: React.FormEvent) => {
     e.preventDefault();
-    
-    if (!joinSessionId.trim()) {
-      setError('Please enter a session ID');
-      return;
-    }
-
-    // Extract session ID from URL or use as-is
-    let sessionId = joinSessionId.trim();
-    let fragment = '';
-
-    // Handle full URL input. Session IDs are URL-safe base64 (alphabet:
-    // A-Z a-z 0-9 - _) so the character class must include '-' and '_';
-    // the older [a-z0-9]+ pattern silently truncated ~50% of valid IDs.
-    if (sessionId.includes('/s/')) {
-      // Parse out both the session ID and any URL fragment (#k=secret).
-      // The fragment carries the join secret added in Phase 6.1.
-      const match = sessionId.match(/\/s\/([A-Za-z0-9_-]+)(#[^\s]*)?/);
-      if (match) {
-        sessionId = match[1];
-        fragment = match[2] ?? '';
-      }
-    }
-
-    setLoading(true);
+    setRateLimitRetry(null);
     setError(null);
-
     try {
-      const response = await fetch(`/api/sessions/${sessionId}`);
-      
-      if (!response.ok) {
-        throw new Error('Session not found');
+      const url = new URL(invite.trim(), window.location.origin);
+      if (url.origin === window.location.origin && /^\/(?:v2\/)?s\//.test(url.pathname)) {
+        setInvite('');
+        setError('This invitation has expired. Ask the host for a new invite link.');
+        return;
       }
-
-      // Carry forward any URL fragment the user pasted so the joining page
-      // can read the secret from window.location.hash.
-      navigate(`/s/${sessionId}${fragment}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Session not found');
-      setLoading(false);
+      if (url.origin === window.location.origin && !url.username && !url.password && !url.search &&
+          /^\/v3\/s\/[A-Za-z0-9_-]{22}$/.test(url.pathname) && readInvite(url.hash)) {
+        // Only JoinSession may decide whether this invite is valid. Never send
+        // the pasted fragment to an HTTP lookup, a redirect or an access log.
+        navigate(url.pathname + url.hash);
+        return;
+      }
+    } catch {
+      // Malformed or incomplete link; show the same actionable message.
     }
-  }, [joinSessionId, navigate]);
+    setError('Paste the complete Sendie invite link from this server, including everything after #.');
+  }, [invite, navigate]);
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-center p-4 relative">
@@ -158,7 +137,7 @@ export default function HomePage() {
             Private P2P Collaboration Rooms
           </p>
           <p className="text-slate-500 mt-2">
-            Share files and live media directly between browsers with end-to-end encryption.
+            Create a room and share a private invite. Guests just open the link.
           </p>
         </div>
 
@@ -189,9 +168,13 @@ export default function HomePage() {
         <form onSubmit={handleJoinSession} className="space-y-3">
           <input
             type="text"
-            value={joinSessionId}
-            onChange={(e) => setJoinSessionId(e.target.value)}
-            placeholder="Enter session ID or paste link"
+            value={invite}
+            onChange={(e) => setInvite(e.target.value)}
+            aria-label="Sendie invite link"
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder="Paste the complete invite link"
             disabled={loading}
             className={`
               w-full px-4 py-3 rounded-xl
@@ -205,11 +188,11 @@ export default function HomePage() {
           
           <button
             type="submit"
-            disabled={loading || !joinSessionId.trim()}
+            disabled={loading || !invite.trim()}
             className={`
               w-full py-3 px-6 rounded-xl font-medium
               transition-all duration-200
-              ${loading || !joinSessionId.trim()
+              ${loading || !invite.trim()
                 ? 'bg-slate-800/50 text-slate-500 cursor-not-allowed border border-slate-700/40'
                 : 'bg-slate-800 hover:bg-slate-700 text-white border border-slate-700'
               }
@@ -274,15 +257,12 @@ export default function HomePage() {
                 Sendie establishes direct peer-to-peer connections between browsers using WebRTC.
               </p>
               <p>
-                <strong className="text-white">Everything is encrypted.</strong> WebRTC uses DTLS encryption automatically—we couldn't 
-                see your files even if we wanted to.
+                <strong className="text-white">Treat invitations as private.</strong> Anyone with the complete link can
+                request admission. Removing a peer invalidates the old invite for everyone.
               </p>
               <p>
-                <strong className="text-white">Verify who you're talking to.</strong> Each connection shows a verification code (SAS). 
-                Compare it with your recipient to confirm there's no one in the middle.
-              </p>
-              <p className="text-gray-500 text-xs pt-2 border-t border-gray-700">
-                We only know that a session existed, not what was transferred. Your Discord username is used for session creation only.
+                <strong className="text-white">No codes to type.</strong> The link identifies the host, whose browser
+                introduces room members to each other. An optional safety code is available if you want to check a particular person.
               </p>
             </div>
           )}

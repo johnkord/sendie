@@ -46,7 +46,7 @@
       "label": "install-client",
       "type": "shell",
       "command": "npm",
-      "args": ["install"],
+      "args": ["ci"],
       "options": {
         "cwd": "${workspaceFolder}/client"
       },

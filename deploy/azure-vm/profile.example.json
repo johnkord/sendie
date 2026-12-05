@@ -1,0 +1,13 @@
+{
+  "target": "example-lab",
+  "hostname": "gateway.example.invalid",
+  "vmHostname": "example-vm",
+  "registry": "registry.example.invalid",
+  "repositories": {
+    "gateway": "example/gateway",
+    "server": "example/server"
+  },
+  "project": "example-stack",
+  "volume": "example-data",
+  "httpsBind": "127.0.0.1"
+}

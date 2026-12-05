@@ -2,7 +2,7 @@ using Sendie.Server.Services;
 
 namespace Sendie.Server.Tests.Services;
 
-public class SessionServiceTests
+public class SessionServiceTests : IDisposable
 {
     private readonly SessionService _sut;
     private const string TestUserId = "test-user-123";  // Test Discord user ID
@@ -13,6 +13,35 @@ public class SessionServiceTests
         // don't have to spin up Data Protection for unit tests.
         var pepper = System.Text.Encoding.UTF8.GetBytes("sendie-tests-pepper-do-not-use-in-prod");
         _sut = new SessionService(logger: null, testPepper: pepper);
+    }
+
+    public void Dispose() => _sut.Dispose();
+
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task GraceAndActivePairsCannotExtendRoomBeyondTwentyFourHours()
+    {
+        var clock = new Clock();
+        using var sessions = new SessionService(null, new byte[32], clock);
+        var room = sessions.CreateSession(TestUserId);
+        sessions.AddPeerToSession(room.Id, "host", TestUserId);
+        sessions.AddPeerToSession(room.Id, "a");
+        sessions.AddPeerToSession(room.Id, "b");
+        sessions.UpdateHostConnectionState(room.Id, "host", TestUserId, true);
+        sessions.RecordPair(room.Id, "a", "b");
+        clock.Now = clock.Now.AddHours(24).AddSeconds(-1);
+        sessions.RemovePeerFromSession(room.Id, "host");
+        sessions.UpdateHostConnectionState(room.Id, "host", TestUserId, false);
+        sessions.GetSession(room.Id)!.AbsoluteExpiresAt.Should().Be(room.CreatedAt.AddHours(24));
+        clock.Now = clock.Now.AddSeconds(1);
+        (await sessions.InRoomAsync(room.Id, false, () => Task.FromResult(true))).Should().BeFalse();
+        sessions.GetPeerByConnectionId("a").Should().BeNull();
+        sessions.ValidateSecret(room.Id, room.Secret).Should().BeFalse();
     }
 
     #region CreateSession Tests

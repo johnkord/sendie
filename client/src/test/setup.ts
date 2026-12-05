@@ -47,10 +47,10 @@ class MockRTCPeerConnection {
   onnegotiationneeded: (() => void) | null = null;
   ontrack: ((event: { streams: MediaStream[]; track: MediaStreamTrack }) => void) | null = null;
 
-  createDataChannel() {
+  createDataChannel(label: string) {
     // Schedule negotiationneeded asynchronously, like real browsers.
     queueMicrotask(() => this.onnegotiationneeded?.());
-    return new MockRTCDataChannel();
+    return new MockRTCDataChannel(label);
   }
 
   addTrack(track: MediaStreamTrack, _stream?: MediaStream): unknown {
@@ -109,7 +109,11 @@ class MockRTCPeerConnection {
 }
 
 class MockRTCDataChannel {
-  readyState = 'open';
+  constructor(readonly label: string) {}
+  ordered = true;
+  maxRetransmits = null;
+  maxPacketLifeTime = null;
+  readyState = 'connecting';
   binaryType = 'arraybuffer';
   bufferedAmount = 0;
   bufferedAmountLowThreshold = 0;

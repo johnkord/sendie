@@ -43,7 +43,7 @@ export function FileQueue({
             <div className="text-sm font-medium text-slate-200">Broadcast mode</div>
             <p className="text-xs text-slate-500 truncate">
               {broadcastMode
-                ? 'Offer retained files to future joiners'
+                ? 'Offer retained files to future confirmed peers'
                 : 'Do not retain files for later joiners'}
             </p>
           </div>
