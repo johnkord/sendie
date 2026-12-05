@@ -11,7 +11,7 @@ RUN set -eu; npm run build; test -s dist/THIRD-PARTY-NOTICES.txt; \
     for f in worker.js tls.mjs tls.wasm LICENSE.openssl.txt LICENSE.sframe.txt LICENSE.emscripten.txt; do \
         test -s "dist/pq-v2/$f"; cmp "public/pq-v2/$f" "dist/pq-v2/$f"; done
 
-FROM nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+FROM nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7
 # The upstream image predates the 3.5.10 LTS security patch. Use exact,
 # distro-signed packages; a retired pin must fail the build, not float.
 RUN apk add --no-cache libssl3=3.5.10-r0 libcrypto3=3.5.10-r0 \
