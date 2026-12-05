@@ -31,9 +31,11 @@ const built = resolve(process.env.FULL_APP_DIST || resolve(root, '../../client/d
 // Chromium uses UNIX sockets below TMPDIR (108-byte sockaddr limit on Linux).
 const scratch = await mkdtemp(join(tmpdir(), 'sendie-room-'));
 const dist = join(scratch, 'spa');
+const fixtureArtifacts = join(scratch, 'dotnet');
+const fixtureDll = join(fixtureArtifacts, 'bin', 'FixtureHost', 'release', 'FixtureHost.dll');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const runFile = promisify(execFile);
-let activeHost, current, browsers = [], interrupted = false, clip, fixtureBuilt = false;
+let activeHost, current, browsers = [], interrupted = false, clip;
 const localEnv = { ...process.env, TMPDIR: scratch, TEMP: scratch, TMP: scratch,
   DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: 'true' };
 
@@ -51,18 +53,21 @@ async function movie() {
 
 async function fixture() {
   const audit = createAudit();
-  // The file-app startup cache can otherwise run yesterday's referenced Sendie.Server DLL.
-  const proc = spawn('dotnet', ['run', fixtureBuilt ? '--no-build' : '--no-cache', '--file', join(root, 'host', 'FixtureHost.cs'), '--', dist],
+  const proc = spawn('dotnet', [fixtureDll, dist],
     { cwd: scratch, env: localEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = once(proc, 'close');
   // Handle a missing dotnet runtime as well as ordinary exit; never echo a ticket/invitation.
   void exited.catch(() => {});
   proc.stdin.on('error', () => {});
   activeHost = { proc, exited };
-  const buildErrors = [];
+  const startupErrors = new Set();
   const observeLog = (line, source) => {
     audit.observe('log', line, source);
-    for (const code of line.match(/\b(?:CS|MSB|NETSDK|NU)\d{4}\b/g) ?? []) if (!buildErrors.includes(code)) buildErrors.push(code);
+    if (!started) {
+      for (const code of line.match(/\b(?:[A-Z]\w*Exception|(?:CS|MSB|NETSDK|NU)\d{4})\b/g) ?? []) startupErrors.add(code);
+      if (line.includes('requires private parent-process pipes')) startupErrors.add('private pipe unavailable');
+      if (line.includes('install or update .NET')) startupErrors.add('required runtime unavailable');
+    }
   };
   createInterface({ input: proc.stderr }).on('line', line => observeLog(line, 'fixture stderr'));
   const lines = createInterface({ input: proc.stdout });
@@ -75,13 +80,12 @@ async function fixture() {
         const { origin, hostTicket, memberTicket } = JSON.parse(line);
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(origin) && hostTicket && memberTicket, 'invalid fixture startup record');
         started = true;
-        fixtureBuilt = true;
         ready.resolve({ origin, hostTicket, memberTicket, audit });
       } catch { ready.reject(new Error('Invalid private startup record from fixture')); }
     } else observeLog(line, 'fixture stdout');
   });
   lines.on('close', () => {
-    if (!started) ready.reject(new Error(`Loopback fixture did not start${buildErrors.length ? ` (${buildErrors.join(', ')})` : ''}`));
+    if (!started) ready.reject(new Error(`Loopback fixture did not start${startupErrors.size ? ` (${[...startupErrors].join(', ')})` : ''}`));
   });
   try {
     return await ready.promise;
@@ -181,6 +185,13 @@ async function openApp({ origin, hostTicket, audit }) {
 
 try {
   for (const name of ['TMPDIR', 'TEMP', 'TMP']) process.env[name] = scratch;
+  // Build under the repository's global.json, not the system SDK selected from a temp directory.
+  // Only the compiled host gets private pipes; compiler diagnostics contain no tickets.
+  const build = spawn('dotnet', ['build', join(root, 'host', 'FixtureHost.csproj'), '-c', 'Release',
+    '--artifacts-path', fixtureArtifacts, '--nologo', '--verbosity', 'quiet'],
+  { cwd: root, env: localEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+  const [code] = await once(build, 'close');
+  if (code !== 0) throw new Error(`Building the loopback fixture failed (exit ${code}).`);
   // Check actual build inputs before starting browsers. The room journey also verifies the wire version.
   // Pin one real build per invocation even if another developer rebuilds
   // client/dist halfway through the engine matrix.

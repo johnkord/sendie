@@ -1,6 +1,3 @@
-#:sdk Microsoft.NET.Sdk.Web
-#:project ../../../server/Sendie.Server/Sendie.Server.csproj
-#:property PublishAot=false
 using System.Net;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
