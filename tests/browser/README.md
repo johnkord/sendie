@@ -2,7 +2,7 @@
 
 The runner builds the .NET 10 [fixture project](host/FixtureHost.csproj) once into private temporary output, then starts a fresh loopback server for each journey. It opens two independent browser processes and drives the **built React room**. It uses the production hub and authorization policies, ephemeral test-only cookies issued over private process pipes, synthetic data and isolated browser profiles. It never accepts live credentials or a URL to test. It does not bypass peer admission or replace WebRTC, TLS or SFrame. No helper is part of either shipping image.
 
-Prerequisites: Node 24.22.3+ (24.x), .NET 10 SDK and the browsers below. Media and watch-party journeys also require `ffmpeg` with libvpx. `--open` requires a desktop display; `--launch-smoke` and automated journeys run headless.
+Prerequisites: Node 24.22.3+ (24.x), .NET 10 SDK and the browsers below. Media and watch-party journeys also require `ffmpeg` with libvpx. On headless Linux, Firefox Web Audio needs a running audio server with a clocked output; a PulseAudio null sink is sufficient and requires no speakers. The [CI workflow](../../.github/workflows/ci.yml) shows the setup. `--open` requires a desktop display; `--launch-smoke` and automated journeys run headless.
 
 ```sh
 npm --prefix client ci && npm --prefix client run build

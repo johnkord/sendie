@@ -100,8 +100,19 @@ jobs:
       - run: npm --prefix tests/browser ci && npm --prefix tests/browser run test:audit
       - run: npx --no-install playwright-core install --with-deps chromium firefox
         working-directory: tests/browser
-      - run: command -v ffmpeg >/dev/null || { sudo -A apt-get update && sudo -A apt-get install -y ffmpeg; }
-      - run: node tests/browser/run.mjs "${{ matrix.host }}" "${{ matrix.guest }}"
+      - name: Install headless media dependencies
+        run: |
+          sudo -A apt-get update
+          sudo -A apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
+      - name: Exercise protected media with a clocked audio output
+        run: |
+          export PULSE_RUNTIME_PATH="$RUNNER_TEMP/sendie-audio"
+          install -d -m 700 "$PULSE_RUNTIME_PATH"
+          pulseaudio --start --exit-idle-time=-1
+          trap 'pactl exit' EXIT
+          pactl load-module module-null-sink sink_name=sendie_ci rate=48000 >/dev/null
+          pactl set-default-sink sendie_ci
+          node tests/browser/run.mjs "${{ matrix.host }}" "${{ matrix.guest }}"
 
   qualified:
     name: Preview qualification
