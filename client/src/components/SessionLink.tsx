@@ -7,15 +7,26 @@ interface SessionLinkProps {
 export function SessionLink({ shareUrl }: SessionLinkProps) {
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
+  const [failedLink, setFailedLink] = useState<string | null>(null);
+  const canShare = typeof navigator.share === 'function' &&
+    (!navigator.canShare || navigator.canShare({ url: shareUrl }));
+  async function shareInvite() {
+    setFailedLink(null);
+    try { await navigator.share({ url: shareUrl }); }
+    catch (error) {
+      if (!(error instanceof Error && error.name === 'AbortError')) setFailedLink(shareUrl);
+    }
+  }
   const copied = copiedLink === shareUrl;
 
   const handleCopy = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopiedLink(shareUrl);
+      setFailedLink(null);
       setTimeout(() => setCopiedLink(current => current === shareUrl ? null : current), 2000);
-    } catch (err) {
-      console.error('Failed to copy:', err);
+    } catch {
+      setFailedLink(shareUrl);
     }
   }, [shareUrl]);
 
@@ -34,6 +45,8 @@ export function SessionLink({ shareUrl }: SessionLinkProps) {
           onClick={(e) => e.currentTarget.select()}
           title="Click to select, then copy"
         />
+        {canShare && <button type="button" className="px-3 rounded-md text-sm text-white bg-purple-600"
+          onClick={shareInvite}>Share</button>}
         <button
           onClick={handleCopy}
           className={`
@@ -48,6 +61,7 @@ export function SessionLink({ shareUrl }: SessionLinkProps) {
           {copied ? '✓' : 'Copy'}
         </button>
       </div>
+      {failedLink === shareUrl && <p role="status" className="mt-2 text-xs text-slate-300">Select the invite link and copy it manually.</p>}
     </div>
   );
 }

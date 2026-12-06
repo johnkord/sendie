@@ -153,6 +153,30 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
     expect(pageViolations).toEqual(['first-room-peer']);
   });
 
+  it('finishes answering a remote offer before a local negotiation can make its own offer', async () => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const setRemote = pc.setRemoteDescription.bind(pc);
+    let resume = () => {};
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    vi.spyOn(pc, 'setRemoteDescription').mockImplementation(async description => {
+      await setRemote(description);
+      await pending;
+    });
+    const local = vi.spyOn(pc, 'setLocalDescription');
+    const { signalingService } = await import('./SignalingService');
+    vi.mocked(signalingService.sendAnswerTo).mockClear();
+    vi.mocked(signalingService.sendOfferTo).mockClear();
+    const answering = multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+    await vi.waitFor(() => expect(pc.signalingState).toBe('have-remote-offer'));
+    const negotiating = pc.onnegotiationneeded?.call(pc, new Event('negotiationneeded'));
+    await Promise.resolve();
+    expect(local).not.toHaveBeenCalled();
+    resume();
+    await Promise.all([answering, negotiating]);
+    expect(signalingService.sendAnswerTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-answer');
+    expect(signalingService.sendOfferTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-offer');
+  });
+
   it('handleOffer ignores incoming offer when impolite peer is mid-offer (glare)', async () => {
     // 'me' > 'peer-aaa' lexicographically → local is impolite, peer is polite.
     // Wait: lexicographic — 'm' < 'p', so 'me' < 'peer-aaa'.
