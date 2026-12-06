@@ -196,6 +196,7 @@ class WatchPartyService {
   private driftLoopCancel: (() => void) | null = null;
   // Heartbeat timer, host only.
   private heartbeatTimer: number | null = null;
+  private scheduledPlay?: number;
   // Watchdog for stale timeline messages, follower only.
   private staleTimelineTimer: number | null = null;
   // Monotonic seq counter used by the host. Followers ignore older
@@ -438,6 +439,8 @@ class WatchPartyService {
    */
   hostPlay(): void {
     if (this.state.role !== 'host' || !this.videoEl) return;
+    const player = this.videoEl;
+    this.cancelScheduledPlay();
     // Use the lookahead so receivers see anchorMono > hostMono and
     // their drift loop holds them paused at anchorTime until the
     // moment of transition.
@@ -448,17 +451,25 @@ class WatchPartyService {
     });
     // Schedule the local play to fire at exactly the lookahead
     // moment too, keeping the host aligned with the followers.
-    setTimeout(() => {
-      void this.videoEl?.play().catch(() => {
+    this.scheduledPlay = window.setTimeout(() => {
+      this.scheduledPlay = undefined;
+      if (this.videoEl !== player || this.state.role !== 'host') return;
+      void player.play().catch(() => {
         // autoplay policy may reject if no user gesture in chain;
         // surface so UI can render a click-to-play overlay.
-        this.surfaceError('Browser blocked auto-play; click the video to start.');
+        if (this.videoEl === player) this.surfaceError('Browser blocked auto-play; click the video to start.');
       });
     }, TRANSITION_LOOKAHEAD_S * 1000);
   }
 
+  private cancelScheduledPlay(): void {
+    window.clearTimeout(this.scheduledPlay);
+    this.scheduledPlay = undefined;
+  }
+
   hostPause(): void {
     if (this.state.role !== 'host' || !this.videoEl) return;
+    this.cancelScheduledPlay();
     this.videoEl.pause();
     this.broadcastTimeline({
       playing: false,
@@ -495,6 +506,7 @@ class WatchPartyService {
    * tear down too; followers just stop listening.
    */
   leave(): void {
+    this.cancelScheduledPlay();
     // Save resume point before tearing down (host only). Best-effort;
     // fire-and-forget the async save. The user might pick the same
     // file again later and we want 'Resume at MM:SS?' to work.
@@ -604,7 +616,7 @@ class WatchPartyService {
       // messages so followers stay aligned with manual <video>
       // controls (e.g. native browser play button, MediaSession).
       const onPlay = () => this.broadcastTimeline({ playing: true });
-      const onPause = () => this.broadcastTimeline({ playing: false });
+      const onPause = () => { this.cancelScheduledPlay(); this.broadcastTimeline({ playing: false }); };
       // Both 'seeking' (start of scrub) and 'seeked' (final position
       // after scrub completes) get broadcast. Without 'seeking',
       // followers only catch up after the host releases the scrubber,
@@ -637,7 +649,10 @@ class WatchPartyService {
         el.removeEventListener('seeked', onSeeked);
         el.removeEventListener('ratechange', onRateChange);
         el.removeEventListener('loadedmetadata', onLoadedMeta);
-        this.videoEl = null;
+        if (this.videoEl === el) {
+          this.cancelScheduledPlay();
+          this.videoEl = null;
+        }
       };
     }
     // Follower: start the drift loop. Use rVFC if available, rAF as

@@ -249,6 +249,12 @@ async function movieReady(page, digest) {
   });
   assert.ok(await page.evaluate(d => window.__fullAppObservation.movieMatches(d), digest), 'forwarded movie is not byte-identical');
 }
+async function startWatchIfPaused(page) {
+  // Autoplay may change Play to Pause between a visibility check and a locator click.
+  await page.getByTitle(/^(Play|Pause) \(synced for everyone\)$/).evaluate(button => {
+    if (button.title === 'Play (synced for everyone)') button.click();
+  });
+}
 async function watch(d, movie) {
   const { a, b } = await twoPeers(d);
   await startMovie(a, b, movie);
@@ -259,8 +265,9 @@ async function watch(d, movie) {
     return v && (paused == null || v.paused === paused) && (position == null || v.currentTime >= position)
       && (rate == null || Math.abs(v.playbackRate - rate) <= 0.08);
   }, wanted);
-  if (!(await pause.isVisible())) await play.click();
-  await waitPlayer(b.page, { paused: false, position: 0.4 });
+  await a.page.getByTitle('2 of 2 peers ready').waitFor();
+  await startWatchIfPaused(a.page);
+  await Promise.all([a, b].map(e => waitPlayer(e.page, { paused: false, position: 0.4 })));
   await pause.click();
   await waitPlayer(b.page, { paused: true });
   await a.page.getByTitle('Forward 10 seconds (synced for everyone)').click();
@@ -291,8 +298,7 @@ async function unplayableMovie(d, movie) {
   await a.page.getByText('Sending to viewers...', { exact: true }).waitFor({ state: 'hidden' });
   await button(c.page, 'Decline').click();
   await chat(c, [a, b], unique('left-watch-party'));
-  const play = a.page.getByTitle('Play (synced for everyone)');
-  if (await play.isVisible()) await play.click();
+  await startWatchIfPaused(a.page);
   await b.page.waitForFunction(() => {
     const video = document.querySelector('video[src^="blob:"]');
     return video && !video.paused && video.currentTime > 0.4;
@@ -443,6 +449,17 @@ async function lateContent(d, movie, kind) {
     await presented(b.page, { mic440: true });
   }
   const c = await d.peer('late'), earlierWorkers = (await snapshot(a.page)).workers.length;
+  if (kind === 'media') await c.page.addInitScript(() => {
+    // A reliable data channel preserves order, but need not beat a SignalR media offer.
+    const descriptor = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage');
+    Object.defineProperty(RTCDataChannel.prototype, 'onmessage', { ...descriptor, set(callback) {
+      if (!callback) return descriptor.set.call(this, callback);
+      const delayed = event => setTimeout(() => {
+        if (descriptor.get.call(this) === delayed) callback.call(this, event);
+      }, 200);
+      descriptor.set.call(this, delayed);
+    } });
+  });
   const beforeAdmission = async () => {
     await chat(a, [b], unique('before-late-member-admission'));
     await noContent(c);
