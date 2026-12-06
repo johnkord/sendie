@@ -1,3 +1,4 @@
+import { base64ToBytes, sendForwardedMovie } from './watchPartyForwarding';
 import { multiPeerWebRTCService } from './MultiPeerWebRTCService';
 import { signalingService } from './SignalingService';
 import { cryptoService } from './CryptoService';
@@ -86,14 +87,6 @@ export type WatchPartyRole = 'host' | 'follower' | 'idle';
 // peers play from the resulting in-memory Blob URL with the timeline
 // algorithm.
 export type WatchPartyMode = 'local' | 'forward';
-
-// --- Forward-mode tuning ---
-
-// Pause sending when local SCTP buffered amount exceeds this many
-// bytes; resume after the channel drains. We poll instead of using
-// the bufferedamountlow event because the file-transfer service
-// also subscribes to that event.
-const FORWARD_HIGH_WATERMARK = 128 * 1024;
 
 export interface WatchPartyState {
   // Stable id assigned at session start by the host. Followers ignore
@@ -257,6 +250,7 @@ class WatchPartyService {
   private receiveOpfsName: string | null = null;
   private receiveWriteQueue: Promise<void> = Promise.resolve();
   // Follower: Blob URL for the assembled file. Revoked on leave.
+  private pendingPlayerReady: { url: string; peerId: string; sessionId: string } | null = null;
   private receivedBlobUrl: string | null = null;
   private receivedOpfsName: string | null = null;
   // Follower: progress reported back to host every PROGRESS_ACK_EVERY chunks.
@@ -371,7 +365,7 @@ class WatchPartyService {
    *              streams rendered A/V via WebRTC tracks; followers
    *              receive without needing a local copy.
    */
-  async startAsHost(file: File, mode: WatchPartyMode = 'local'): Promise<void> {
+  async startAsHost(file: File, mode: WatchPartyMode = 'local', resumeAt: number | null = null): Promise<void> {
     if (this.state.role !== 'idle') {
       throw new Error('Already in a watch party. Leave first.');
     }
@@ -383,6 +377,7 @@ class WatchPartyService {
     if (!roomAllowsFileSender(myPeerId)) {
       throw new Error('Only the room host may start a watch party in host-only mode.');
     }
+    this.pendingHostSeek = resumeAt;
     const sessionId = cryptoService.generateFileId();
     this.state = {
       sessionId,
@@ -495,24 +490,6 @@ class WatchPartyService {
   }
 
   /**
-   * Queue a seek to apply once the host's video has loaded metadata.
-   * Used by the resume flow: the UI knows the resume point before
-   * the <video> element is bound. Calling this before
-   * attachVideoElement has no effect until metadata loads; calling
-   * after metadata has already loaded applies immediately if there
-   * is a video element.
-   */
-  setPendingHostSeek(seconds: number): void {
-    if (this.state.role !== 'host') return;
-    if (this.videoEl && this.videoEl.readyState >= 1 && this.videoEl.duration > 0) {
-      // Metadata already loaded; apply now.
-      this.hostSeek(seconds);
-      return;
-    }
-    this.pendingHostSeek = seconds;
-  }
-
-  /**
    * Anyone: leave the watch party. Host triggers wp-end so followers
    * tear down too; followers just stop listening.
    */
@@ -555,6 +532,7 @@ class WatchPartyService {
     this.forwardSourceFile = null;
     const activeWritable = this.receiveOpfsWritable;
     const activeOpfsName = this.receiveOpfsName;
+    this.pendingPlayerReady = null;
     const receivedOpfsName = this.receivedOpfsName;
     this.resetIncomingForwardFields();
     activeWritable?.abort().catch(() => {});
@@ -677,6 +655,15 @@ class WatchPartyService {
     // Doing the sync once here, deterministically, makes startup
     // crisp.
     const initialSync = () => {
+      const ready = this.pendingPlayerReady;
+      if (ready && el === this.videoEl && el.currentSrc === ready.url && el.readyState >= 2 &&
+          this.state.sessionId === ready.sessionId && this.state.hostPeerId === ready.peerId) {
+        this.pendingPlayerReady = null;
+        this.broadcastPeerState();
+        multiPeerWebRTCService.sendTo(ready.peerId, JSON.stringify({
+          type: 'wp-file-ready', sessionId: ready.sessionId,
+        } satisfies DataChannelMessage));
+      }
       const tl = this.lastTimeline;
       console.log(
         '[watch-party] initialSync: readyState=', el.readyState,
@@ -789,7 +776,7 @@ class WatchPartyService {
 
   private broadcastPeerState(): void {
     if (!this.state.sessionId || this.state.role === 'idle') return;
-    const peerState: 'idle' | 'ready' | 'buffering' = this.state.localFile ? 'ready' : 'idle';
+    const peerState: 'idle' | 'ready' | 'buffering' = this.pendingPlayerReady ? 'buffering' : this.state.localFile ? 'ready' : 'idle';
     const mediaTime = this.videoEl?.currentTime;
     const msg: DataChannelMessage = {
       type: 'wp-peer-state',
@@ -1258,64 +1245,22 @@ class WatchPartyService {
     this.forwardAckedByPeer.set(peerId, 0);
     this.state.forwardProgress.set(peerId, 0);
     this.emitState();
-    for (let i = 0; i < totalChunks; i++) {
-      if (cancelled) return;
-      // Backpressure: wait until SCTP buffered bytes drop below the
-      // low watermark. Conservative; we accept slower sends in
-      // exchange for not exhausting browser-side buffers.
-      while (
-        !cancelled
-        && multiPeerWebRTCService.getBufferedAmount(peerId) > FORWARD_HIGH_WATERMARK
-      ) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      if (cancelled) {
-        this.forwardCancelByPeer.delete(peerId);
-        return;
-      }
-      // Also wait until receiver hasn't fallen too far behind on
-      // ACKs. Lets us drop the chunked send if the receiver has
-      // stalled.
-      while (
-        !cancelled
-        && (this.forwardAckedByPeer.get(peerId) ?? 0) + 256 < i
-      ) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      if (cancelled) {
-        this.forwardCancelByPeer.delete(peerId);
-        return;
-      }
-      const slice = file.slice(
-        i * WATCH_PARTY_FORWARD_CHUNK_SIZE,
-        (i + 1) * WATCH_PARTY_FORWARD_CHUNK_SIZE,
-      );
-      const buf = await slice.arrayBuffer();
-      this.enforceSendingPolicy();
-      if (cancelled || this.state.sessionId !== start.sessionId) return;
-      const b64 = bytesToBase64(new Uint8Array(buf));
-      const msg: DataChannelMessage = {
-        type: 'wp-file-chunk-meta',
-        sessionId: this.state.sessionId!,
-        chunkIndex: i,
-        data: b64,
-      };
-      if (!multiPeerWebRTCService.sendTo(peerId, JSON.stringify(msg))) {
-        this.forwardCancelByPeer.delete(peerId);
-        this.surfaceError('The protected connection closed before all watch-party bytes could be sent.');
-        return;
-      }
-      // Approximate progress (host's view) using i+1.
-      this.state.forwardProgress.set(peerId, ((i + 1) / totalChunks) * 0.99);
-      // Throttle re-renders: emit state every 16 chunks.
-      if (i % 16 === 0) this.emitState();
-    }
+    const outcome = await sendForwardedMovie(file, start.sessionId, {
+      active: () => {
+        this.enforceSendingPolicy();
+        return !cancelled && this.state.sessionId === start.sessionId;
+      },
+      bufferedAmount: () => multiPeerWebRTCService.getBufferedAmount(peerId),
+      acknowledged: () => this.forwardAckedByPeer.get(peerId) ?? 0,
+      send: message => multiPeerWebRTCService.sendTo(peerId, JSON.stringify(message)),
+      progress: index => {
+        this.state.forwardProgress.set(peerId, ((index + 1) / totalChunks) * 0.99);
+        if (index % 16 === 0) this.emitState();
+      },
+    });
     if (cancelled) return;
-    const end: DataChannelMessage = {
-      type: 'wp-file-end',
-      sessionId: this.state.sessionId!,
-    };
-    multiPeerWebRTCService.sendTo(peerId, JSON.stringify(end));
+    if (outcome === 'closed')
+      this.surfaceError('The protected connection closed before all watch-party bytes could be sent.');
     this.emitState();
     this.forwardCancelByPeer.delete(peerId);
   }
@@ -1636,12 +1581,9 @@ class WatchPartyService {
       playbackUrl: this.receivedBlobUrl,
       error: null,
     };
+    this.pendingPlayerReady = { url: this.receivedBlobUrl, peerId, sessionId: msg.sessionId };
     this.emitState();
     this.broadcastPeerState();
-    multiPeerWebRTCService.sendTo(peerId, JSON.stringify({
-      type: 'wp-file-ready',
-      sessionId: msg.sessionId,
-    } satisfies DataChannelMessage));
   }
 
   private async prepareForwardStorage(mediaSize: number, sessionId: string, generation: number): Promise<void> {
@@ -1766,24 +1708,6 @@ class WatchPartyService {
 }
 
 // -------- Helpers --------
-
-function bytesToBase64(bytes: Uint8Array): string {
-  // arrays (String.fromCharCode.apply has an arg-count cap).
-  let binary = '';
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
 
 // -------- Resume helpers (persistent playback position) --------
 

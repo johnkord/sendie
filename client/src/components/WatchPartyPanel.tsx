@@ -1,3 +1,4 @@
+import { multiPeerWebRTCService } from '../services/MultiPeerWebRTCService';
 import { useEffect, useRef, useState } from 'react';
 import { watchPartyService, loadResumePoint } from '../services';
 import type { WatchPartyState, WatchPartyPeerInfo } from '../services';
@@ -61,7 +62,9 @@ export function WatchPartyPanel() {
       // Look up a saved resume point. If we have one and the user
       // confirms, kick off the host with a queued seek-on-ready.
       let resumeAt: number | null = null;
+      const generation = multiPeerWebRTCService.roomGeneration;
       const resume = await loadResumePoint(file);
+      if (generation !== multiPeerWebRTCService.roomGeneration || watchPartyService.getState().role !== 'idle') return;
       if (resume) {
         const mm = Math.floor(resume.anchorTime / 60);
         const ss = Math.floor(resume.anchorTime % 60).toString().padStart(2, '0');
@@ -71,13 +74,7 @@ export function WatchPartyPanel() {
         if (ok) resumeAt = resume.anchorTime;
       }
       try {
-        await watchPartyService.startAsHost(file, pendingMode);
-        if (resumeAt !== null) {
-          // Queue the seek for once the video has metadata. The
-          // attachVideoElement loadedmetadata handler runs hostSeek
-          // -> which broadcasts. Until then we just remember it.
-          watchPartyService.setPendingHostSeek(resumeAt);
-        }
+        await watchPartyService.startAsHost(file, pendingMode, resumeAt);
       } catch (err) {
         console.error('Watch party start failed:', err);
       }

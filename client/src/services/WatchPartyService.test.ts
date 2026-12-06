@@ -141,12 +141,17 @@ describe('WatchPartyService forward receive protocol', () => {
     });
     emit({ type: 'wp-file-end', sessionId: 'watch-session' });
 
-    await vi.waitFor(() => {
-      expect(sentMessages()).toContainEqual({
-        type: 'wp-file-ready',
-        sessionId: 'watch-session',
-      });
+    await vi.waitFor(() => expect(watchPartyService.getState().playbackUrl).toBe('blob:watch-party-test'));
+    expect(sentMessages().some(message => message.type === 'wp-file-ready')).toBe(false);
+    const player = document.createElement('video');
+    Object.defineProperties(player, {
+      currentSrc: { value: 'blob:watch-party-test' }, readyState: { value: 2 },
     });
+    const detach = watchPartyService.attachVideoElement(player);
+    player.dispatchEvent(new Event('canplay'));
+    expect(sentMessages().filter(message => message.type === 'wp-file-ready'))
+      .toEqual([{ type: 'wp-file-ready', sessionId: 'watch-session' }]);
+    detach();
     const state = watchPartyService.getState();
     expect(state.mode).toBe('local');
     expect(state.localFile?.name).toBe('clip.mp4');

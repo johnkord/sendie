@@ -11,22 +11,27 @@ import { createAudit, readInvite } from './scenarios/admission.mjs';
 import { createDriver, inviteField, snapshot, timeout } from './scenarios/driver.mjs';
 import { journeys } from './scenarios/journeys.mjs';
 
+import { forwardingBenchmark } from './scenarios/forwarding-benchmark.mjs';
+
 const root = import.meta.dirname;
 const args = process.argv.slice(2);
 const open = args.includes('--open'), launchSmoke = args.includes('--launch-smoke');
 const caseArg = args.find(a => a.startsWith('--cases='));
-const selected = open || launchSmoke ? ['launch'] : caseArg?.slice('--cases='.length).split(',') ?? Object.keys(journeys);
+const benchmark = args.includes('--benchmark-forwarding');
+const cases = benchmark ? Object.fromEntries([2, 3].flatMap(count => ['watch', 'file'].map(path =>
+  [path + '-' + count, (driver, movie) => forwardingBenchmark(driver, movie, count, path)]))) : journeys;
+const selected = open || launchSmoke ? ['launch'] : caseArg?.slice('--cases='.length).split(',') ?? Object.keys(cases);
 const engines = args.filter(a => !a.startsWith('--'));
-if (!engines.length) engines.push('chrome', 'firefox');
+if (!engines.length) engines.push('chrome', benchmark ? 'chrome' : 'firefox');
 if (args.includes('--help')) {
-  console.log(`node tests/browser/run.mjs [chrome|firefox chrome|firefox] [--open | --launch-smoke | --cases=${Object.keys(journeys).join(',')}]`);
+  console.log(`node tests/browser/run.mjs [chrome|firefox chrome|firefox] [--open | --launch-smoke | --benchmark-forwarding | --cases=${Object.keys(journeys).join(',')}]`);
   process.exit(0);
 }
 if (!root || Number(process.versions.node.split('.')[0]) < 24) throw new Error('Run with the project’s Node 24 runtime.');
-if (engines.length !== 2 || engines.some(e => !['chrome', 'firefox'].includes(e)) ||
-    args.some(a => a.startsWith('--') && !['--open', '--launch-smoke'].includes(a) && !a.startsWith('--cases=')) ||
+if ((benchmark && (open || launchSmoke || engines.includes('firefox'))) || engines.length !== 2 || engines.some(e => !['chrome', 'firefox'].includes(e)) ||
+    args.some(a => a.startsWith('--') && !['--open', '--launch-smoke', '--benchmark-forwarding'].includes(a) && !a.startsWith('--cases=')) ||
     ((open || launchSmoke) && (caseArg || (open && launchSmoke))) ||
-    (!open && !launchSmoke && selected.some(s => !Object.hasOwn(journeys, s)))) throw new Error('Invalid engines or cases. See --help.');
+    (!open && !launchSmoke && selected.some(s => !Object.hasOwn(cases, s)))) throw new Error('Invalid engines or cases. See --help.');
 const built = resolve(process.env.FULL_APP_DIST || resolve(root, '../../client/dist'));
 // Chromium uses UNIX sockets below TMPDIR (108-byte sockaddr limit on Linux).
 const scratch = await mkdtemp(join(tmpdir(), 'sendie-room-'));
@@ -43,8 +48,8 @@ async function movie() {
   if (!clip) {
     const path = join(scratch, 'generated.webm');
     await runFile('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
-      '-i', 'testsrc2=size=160x96:rate=8', '-t', '24', '-an', '-c:v', 'libvpx', '-deadline', 'realtime',
-      '-cpu-used', '8', '-threads', '1', '-b:v', '65k', path], { env: localEnv });
+      '-i', benchmark ? 'testsrc2=size=640x360:rate=15' : 'testsrc2=size=160x96:rate=8', '-t', '24', '-an', '-c:v', 'libvpx', '-deadline', 'realtime',
+      '-cpu-used', '8', '-threads', '1', '-b:v', benchmark ? '1500k' : '65k', '-fflags', '+bitexact', path], { env: localEnv });
     clip = await readFile(path);
     assert.ok(clip.length > 65536);
   }
@@ -238,7 +243,7 @@ try {
       if (name === 'launch') await openApp(info);
       else {
         current = createDriver(browsers, engines, info);
-        await journeys[name](current, movie);
+        await cases[name](current, movie);
         await current.assertClean();
       }
       passed = true;
