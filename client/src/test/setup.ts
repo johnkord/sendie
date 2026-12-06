@@ -32,6 +32,7 @@ Object.defineProperty(globalThis, 'crypto', {
 // setLocalDescription() form, addTrack/removeTrack/getSenders, and
 // onnegotiationneeded / ontrack callbacks.
 class MockRTCPeerConnection {
+  static async generateCertificate() { return { expires: Date.now() + 86400000, getFingerprints: () => [] }; }
   localDescription: RTCSessionDescriptionInit | null = null;
   remoteDescription: RTCSessionDescriptionInit | null = null;
   signalingState: 'stable' | 'have-local-offer' | 'have-remote-offer' | 'closed' = 'stable';
