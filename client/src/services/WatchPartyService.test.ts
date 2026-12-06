@@ -156,8 +156,13 @@ describe('WatchPartyService forward receive protocol', () => {
       player.dispatchEvent(new Event('error'));
       expect(sentMessages().some(m => m.type === 'wp-file-decline')).toBe(false);
       Object.defineProperty(player, 'currentSrc', { value: 'blob:watch-party-test' });
-      if (outcome === 'error') player.dispatchEvent(new Event('error'));
-      else watchPartyService.leave();
+      if (outcome === 'error') {
+        player.dispatchEvent(new Event('error'));
+        emit({ type: 'wp-timeline', seq: 1, sessionId: 'watch-session', hostPeerId: peerId,
+          playing: false, anchorMono: 1, anchorTime: 0, playbackRate: 1, hostMono: 1,
+          mediaName: 'clip.mp4', mediaDuration: 24 });
+        expect(watchPartyService.getState().error).toBe('This browser could not play the forwarded movie.');
+      } else watchPartyService.leave();
       expect(sentMessages().filter(m => m.type === 'wp-file-decline')).toEqual([
         { type: 'wp-file-decline', sessionId: 'watch-session' },
       ]);

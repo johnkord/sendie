@@ -80,6 +80,7 @@ const OFFSET_WINDOW = 9;
 // and surface a "host disconnected" status. 3x the heartbeat plus a
 // fudge factor for jittery links.
 const STALE_TIMELINE_MS = TIMELINE_HEARTBEAT_MS * 3 + 1000;
+const LOST_SYNC_MESSAGE = 'Lost sync with host (no recent heartbeat). Pausing locally.';
 
 export type WatchPartyRole = 'host' | 'follower' | 'idle';
 // 'local' = each peer plays their own local copy.
@@ -582,7 +583,7 @@ class WatchPartyService {
       this.surfaceError('No active watch party to join.');
       return;
     }
-    this.state = { ...this.state, localFile: file };
+    this.state = { ...this.state, localFile: file, error: null };
     this.emitState();
     this.broadcastPeerState();
   }
@@ -843,7 +844,7 @@ class WatchPartyService {
       if (this.state.role !== 'follower') return;
       const sinceMs = (this.localMono() - this.state.lastTimelineAt) * 1000;
       if (sinceMs > STALE_TIMELINE_MS) {
-        this.surfaceError('Lost sync with host (no recent heartbeat). Pausing locally.');
+        if (!this.state.error) this.surfaceError(LOST_SYNC_MESSAGE);
         if (this.videoEl && !this.videoEl.paused) this.videoEl.pause();
       }
     }, 1000);
@@ -969,7 +970,7 @@ class WatchPartyService {
     this.state = {
       ...this.state,
       lastTimelineAt: this.localMono(),
-      error: null, // any live heartbeat clears 'lost sync' errors
+      error: this.state.error === LOST_SYNC_MESSAGE ? null : this.state.error,
     };
     this.emitState();
   }
