@@ -34,6 +34,7 @@ bundle to the VM.
 ```sh
 # Publisher, from the authorized clean commit:
 scripts/edge.sh verify "$RELEASE" "$GATE"
+scripts/qualify-image.sh "$RELEASE" "$COMMIT" "$GATE"
 node "$KIT/publish.mjs" publish "$PROFILE" "$RELEASE" "$COMMIT" "$GATE" "$BUNDLE"
 # Alternative: collect existing role repo@sha256 digests without pushing.
 # node "$KIT/publish.mjs" collect "$PROFILE" "$RELEASE" "$COMMIT" "$GATE" "$GATEWAY_REF" "$SERVER_REF" "$BUNDLE"

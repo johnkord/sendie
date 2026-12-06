@@ -44,6 +44,13 @@ function smallFile(path, max) {
   return readFileSync(path);
 }
 function main([op, ...args]) {
+  if (op === 'receipt-ids' && args.length === 3) {
+    const [release, source, receipt] = args;
+    const m = checked(smallFile(receipt, 4096), release);
+    requireThat(m.source === source, 'not the independently requested source commit');
+    console.log(m.gateway, m.server, m.platform);
+    return;
+  }
   if (op === 'candidate' && args.length === 6) {
     const [release, source, state, platform, gateway, server] = args;
     requireThat(['clean', 'dirty'].includes(state), 'expected clean or dirty source state');

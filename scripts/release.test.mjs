@@ -48,6 +48,11 @@ test('CLI reads raw detached signature and explicit independent PEM trust, never
     // Synthetic digests only; no key in this test can promote real images.
     writeFileSync(file('manifest'), candidate('cli-check', 'f'.repeat(40), true, 'linux/amd64',
       `sha256:${'a'.repeat(64)}`, `sha256:${'b'.repeat(64)}`));
+    const ids = (release, source) => spawnSync(process.execPath, [new URL('./release.mjs', import.meta.url).pathname,
+      'receipt-ids', release, source, file('manifest')], { encoding: 'utf8' });
+    assert.equal(ids('cli-check', 'f'.repeat(40)).stdout.trim(), `sha256:${'a'.repeat(64)} sha256:${'b'.repeat(64)} linux/amd64`);
+    assert.notEqual(ids('other', 'f'.repeat(40)).status, 0);
+    assert.notEqual(ids('cli-check', 'e'.repeat(40)).status, 0);
     chmodSync(file('private'), 0o644);
     assert.equal(cli('sign', 'cli-check', 'private').status, 1);
     chmodSync(file('private'), 0o600);

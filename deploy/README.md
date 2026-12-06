@@ -12,6 +12,14 @@ scripts/edge.sh verify my-preview deploy/local/build/my-preview.json
 
 This uses a disposable loopback listener (default TCP 18443), CA and data volume. It checks the actual image identities, contents of Docker build contexts, container hardening, negotiated group and rejected alternatives, API and SignalR, worker execution under CSP and the OAuth challenge/callback. It does **not** follow the challenge into Discord or contact a live Sendie site. Only a clean checkout can yield a signable receipt; a receipt is not a signature. Reuse a release ID only for the same version, and never overwrite a previous receipt.
 
+Before publishing, install the [browser runner prerequisites](../tests/browser/README.md), then run:
+
+```sh
+scripts/qualify-image.sh my-preview "$COMMIT" deploy/local/build/my-preview.json
+```
+
+Supply the independently chosen full commit and the **trusted local** receipt from the edge gate. This command requires a clean matching checkout and both immutable images already present. It copies the SPA from the stopped gateway image container, never rebuilds the frontend, and runs all four Chromium/Firefox pairings against the same-commit **fixture backend**. Journey logs go to stderr; stdout gets a JSON summary only after every pairing passes. This is not an image signature, a live Discord exchange or a phone trial. No signing, registry push, cloud credentials or deployment are involved.
+
 For interactive self-host rehearsal, make an owner-only server environment file using [the example](server.env.example) and a disposable localhost certificate with `scripts/local-certs.sh NEW_DIRECTORY`. Set absolute `SENDIE_TLS_DIR` and `SENDIE_SERVER_ENV` paths before `scripts/edge.sh dev-up`; use `scripts/edge.sh dev-down` to stop it. `SENDIE_OFFLINE=true` is the default. Real Discord needs outbound connectivity (`SENDIE_OFFLINE=false`), **your own** redirect URI and explicit secrets. Do not install the disposable CA as a system-wide trust root. [Local Compose contract](local/compose.yaml)
 
 ## Public Azure host
