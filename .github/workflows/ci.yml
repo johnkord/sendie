@@ -113,6 +113,10 @@ jobs:
           pactl load-module module-null-sink sink_name=sendie_ci rate=48000 >/dev/null
           pactl set-default-sink sendie_ci
           node tests/browser/run.mjs "${{ matrix.host }}" "${{ matrix.guest }}"
+          if [[ "${{ matrix.guest }}" = chrome ]]; then
+            cases=$(node -p 'Array(10).fill("watch-unplayable,late-watch,wrong-pin").join(",")')
+            node tests/browser/run.mjs "${{ matrix.host }}" "${{ matrix.guest }}" --cases="$cases"
+          fi
 
   qualified:
     name: Preview qualification
