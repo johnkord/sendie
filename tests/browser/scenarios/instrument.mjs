@@ -120,6 +120,8 @@ export function observeBrowser({ missingTransform }) {
         result.catch(err => {
           if (rtcErrors.length >= 10) return;
           const detail = { op, name: err.name, detail: err.errorDetail, state: this.signalingState };
+          if (op === 'setLocalDescription' && /fingerprint provided but no identity available/i.test(err.message))
+            detail.reason = 'missing-local-dtls-identity';
           if (op === 'setRemoteDescription' && typeof args[0]?.sdp === 'string') {
             // Only public codec identifiers/numbers, never retain SDP, ICE credentials or track IDs.
             detail.videoCodecs = args[0].sdp.split(/(?=^m=)/m).filter(s => s.startsWith('m=video ')).map(section => ({

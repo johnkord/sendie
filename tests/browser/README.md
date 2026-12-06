@@ -23,6 +23,8 @@ What this does **not** test: a real Discord exchange, physical device permission
 
 Run the optional Chromium [forwarding benchmark](../../docs/preview-measurements.md) with `node tests/browser/run.mjs --benchmark-forwarding` from the checkout root.
 
+The `late-media` journey delays the late viewer's ordered data-channel delivery independently of signaling. An active sender's media offer may arrive before invite acceptance on the other path: no receiver should be exposed early, and the viewer must still hear the protected tone after admission.
+
 ## Reviewing a room transition
 
 When changing consent, moderation or resource ownership, pick one ordinary event that can overlap the action: a disconnect, expiry, cancellation or late reply. **If the action never succeeds, who is still waiting, who releases them, and what can they actually do next?** Then let the old completion arrive. It must not revive a retired permission or undo a newer decision.
