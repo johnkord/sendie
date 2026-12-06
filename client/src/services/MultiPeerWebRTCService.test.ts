@@ -162,6 +162,7 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
       await setRemote(description);
       await pending;
     });
+
     const local = vi.spyOn(pc, 'setLocalDescription');
     const { signalingService } = await import('./SignalingService');
     vi.mocked(signalingService.sendAnswerTo).mockClear();
@@ -175,6 +176,87 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
     await Promise.all([answering, negotiating]);
     expect(signalingService.sendAnswerTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-answer');
     expect(signalingService.sendOfferTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-offer');
+  });
+
+  it.each(['offer', 'answer'] as const)('applies the browser-generated %s before signaling it', async type => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const apply = pc.setLocalDescription.bind(pc);
+    vi.spyOn(pc, 'setLocalDescription').mockImplementation(description => {
+      if (!description?.sdp) return Promise.reject(new DOMException('Fingerprint provided but no identity available.', 'OperationError'));
+      return apply(description);
+    });
+    const { signalingService } = await import('./SignalingService');
+    const signal = type === 'offer' ? signalingService.sendOfferTo : signalingService.sendAnswerTo;
+    vi.mocked(signal).mockClear();
+    if (type === 'offer') await pc.onnegotiationneeded?.call(pc, new Event('negotiationneeded'));
+    else await multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+    expect(signal).toHaveBeenCalledExactlyOnceWith('remote-host', `mock-sdp-${type}`);
+  });
+
+  it('rejects an initial media offer instead of creating an unadmitted receiver', async () => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const apply = vi.spyOn(pc, 'setRemoteDescription');
+    await multiPeerWebRTCService.handleOffer('remote-host',
+      sdpWithFingerprint(FP_GENUINE) + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n');
+    expect(apply).not.toHaveBeenCalled();
+    expect(pc.signalingState).toBe('closed');
+  });
+
+  it('replays the first data offer and buffered ICE on a fresh transport after a missing local identity', async () => {
+    const first = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const nativeError = new DOMException('Fingerprint provided but no identity available.', 'OperationError');
+    vi.spyOn(first, 'setLocalDescription').mockRejectedValueOnce(nativeError);
+    const ice = vi.spyOn(RTCPeerConnection.prototype, 'addIceCandidate');
+    const certificate = vi.spyOn(RTCPeerConnection, 'generateCertificate');
+    const { signalingService } = await import('./SignalingService');
+    vi.mocked(signalingService.sendAnswerTo).mockClear();
+    try {
+      await multiPeerWebRTCService.handleIceCandidate('remote-host', 'fixture-candidate', '0', 0);
+      await multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+      expect(first.signalingState).toBe('closed');
+      expect(certificate).toHaveBeenCalledOnce();
+      expect(ice).toHaveBeenCalledOnce();
+      expect(ice.mock.contexts[0]).not.toBe(first);
+      expect(signalingService.sendAnswerTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-answer');
+    } finally { ice.mockRestore(); certificate.mockRestore(); }
+  });
+
+  it('does not revive a room left while a replacement certificate was pending', async () => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    vi.spyOn(pc, 'setLocalDescription').mockRejectedValue(new DOMException('Fingerprint provided but no identity available.', 'OperationError'));
+    let resolveCertificate!: (value: RTCCertificate) => void;
+    const cert = vi.spyOn(RTCPeerConnection, 'generateCertificate')
+      .mockImplementation(() => new Promise(resolve => { resolveCertificate = resolve; }));
+    const { signalingService } = await import('./SignalingService');
+    vi.mocked(signalingService.sendAnswerTo).mockClear();
+    try {
+      const handled = multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+      await vi.waitFor(() => expect(cert).toHaveBeenCalledOnce());
+      multiPeerWebRTCService.resetRoom();
+      resolveCertificate({ expires: Date.now() + 60000, getFingerprints: () => [] });
+      await handled;
+      expect(signalingService.sendAnswerTo).not.toHaveBeenCalled();
+      expect(multiPeerWebRTCService.getOpenChannels()).toEqual([]);
+    } finally { cert.mockRestore(); }
+  });
+
+  it.each([
+    ['Fingerprint provided but no identity available.', 2],
+    ['Certificate fingerprint does not match identity.', 1],
+  ])('closes on %s without ever publishing a failed answer', async (message, attempts) => {
+    const apply = vi.spyOn(RTCPeerConnection.prototype, 'setLocalDescription')
+      .mockRejectedValue(new DOMException(message, 'OperationError'));
+    const error = vi.fn();
+    const off = multiPeerWebRTCService.on('onError', error);
+    const { signalingService } = await import('./SignalingService');
+    vi.mocked(signalingService.sendAnswerTo).mockClear();
+    try {
+      await multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+      expect(apply).toHaveBeenCalledTimes(attempts);
+      expect(error).toHaveBeenCalledOnce();
+      expect(signalingService.sendAnswerTo).not.toHaveBeenCalled();
+      expect(multiPeerWebRTCService.isDataChannelOpen('remote-host')).toBe(false);
+    } finally { apply.mockRestore(); off(); }
   });
 
   it('handleOffer ignores incoming offer when impolite peer is mid-offer (glare)', async () => {
