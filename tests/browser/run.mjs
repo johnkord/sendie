@@ -134,7 +134,8 @@ async function diagnostics(driver) {
       return ['waiting for peers', 'does not match', 'failed', 'protected', 'receiving', 'cancelled',
         'waiting for the other', 'worker', 'signaling connection closed', 'session is locked',
         'cannot protect', 'error', 'watch together (follower)', 'sending to viewers', 'receiving from host',
-        'pick local file', 'declined', 'loading media'].filter(t => text.includes(t));
+        'pick local file', 'declined', 'loading media', 'unexpected or unconfirmed media receiver',
+        'invalid media acknowledgement', 'media key mapping reused', 'peer transport interrupted'].filter(t => text.includes(t));
     }).catch(() => []);
     const alerts = await e.page.getByRole('alert').count().catch(() => 0);
     console.error('   ', e.role, JSON.stringify({

@@ -22,3 +22,5 @@ The 15 journeys cover ordinary (zero-code) admission, wrong host pin and wrong g
 What this does **not** test: a real Discord exchange, physical device permission pickers, all mobile devices, cross-NAT connectivity, a qualified public origin, or independent crypto certification. For a deployed site, use the [operator checks](../../deploy/README.md) followed by the [user walkthrough](../../docs/room-walkthrough.md).
 
 Run the optional Chromium [forwarding benchmark](../../docs/preview-measurements.md) with `node tests/browser/run.mjs --benchmark-forwarding` from the checkout root.
+
+The `late-media` journey delays the late viewer's ordered data-channel delivery independently of signaling. An active sender's media offer may arrive before invite acceptance on the other path: no receiver should be exposed early, and the viewer must still hear the protected tone after admission.

@@ -162,6 +162,7 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
       await setRemote(description);
       await pending;
     });
+
     const local = vi.spyOn(pc, 'setLocalDescription');
     const { signalingService } = await import('./SignalingService');
     vi.mocked(signalingService.sendAnswerTo).mockClear();
@@ -175,6 +176,30 @@ describe('MultiPeerWebRTCService perfect-negotiation', () => {
     await Promise.all([answering, negotiating]);
     expect(signalingService.sendAnswerTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-answer');
     expect(signalingService.sendOfferTo).toHaveBeenCalledExactlyOnceWith('remote-host', 'mock-sdp-offer');
+  });
+
+  it.each(['offer', 'answer'] as const)('applies the browser-generated %s before signaling it', async type => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const apply = pc.setLocalDescription.bind(pc);
+    vi.spyOn(pc, 'setLocalDescription').mockImplementation(description => {
+      if (!description?.sdp) return Promise.reject(new DOMException('Fingerprint provided but no identity available.', 'OperationError'));
+      return apply(description);
+    });
+    const { signalingService } = await import('./SignalingService');
+    const signal = type === 'offer' ? signalingService.sendOfferTo : signalingService.sendAnswerTo;
+    vi.mocked(signal).mockClear();
+    if (type === 'offer') await pc.onnegotiationneeded?.call(pc, new Event('negotiationneeded'));
+    else await multiPeerWebRTCService.handleOffer('remote-host', sdpWithFingerprint(FP_GENUINE));
+    expect(signal).toHaveBeenCalledExactlyOnceWith('remote-host', `mock-sdp-${type}`);
+  });
+
+  it('rejects an initial media offer instead of creating an unadmitted receiver', async () => {
+    const pc = multiPeerWebRTCService.createPeerConnection('remote-host');
+    const apply = vi.spyOn(pc, 'setRemoteDescription');
+    await multiPeerWebRTCService.handleOffer('remote-host',
+      sdpWithFingerprint(FP_GENUINE) + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n');
+    expect(apply).not.toHaveBeenCalled();
+    expect(pc.signalingState).toBe('closed');
   });
 
   it('handleOffer ignores incoming offer when impolite peer is mid-offer (glare)', async () => {
