@@ -40,6 +40,7 @@ class RoomEvents<E extends { [K in keyof E]: unknown[] }> {
 }
 type Peer = {
   pc: RTCPeerConnection; secure?: SecurePeerChannel; pending: RTCIceCandidateInit[];
+  initialLocal: 'first' | 'replacement' | 'applied'; localIce: RTCIceCandidate[];
   descriptions: Promise<void>; ignoreOffer: boolean; fingerprint?: string; pendingMediaOffer?: string;
   slots: Map<MediaSourceKind, Slot>; receivers: Map<string, RTCTrackEvent>;
   maps: Map<string, Mapping>; seen: Set<number>; wired: Set<string>;
@@ -155,13 +156,18 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
   }
   createPeerConnection(id: string): RTCPeerConnection {
     if (this.peers.has(id)) this.closePeerConnection(id);
+    return this.newPeer(id).pc;
+  }
+  private newPeer(id: string, certificate?: RTCCertificate): Peer {
     // Chromium must reserve the encoded pipeline at connection creation. The
     // authenticated source mapping can arrive after the first SDP negotiation.
     const config: RTCConfiguration & { encodedInsertableStreams: boolean } = {
       iceServers: this.iceServers, bundlePolicy: 'max-bundle', encodedInsertableStreams: true,
+      ...(certificate && { certificates: [certificate] }),
     };
     const pc = new RTCPeerConnection(config);
-    const p: Peer = { pc, pending: [], descriptions: Promise.resolve(), ignoreOffer: false, slots: new Map(),
+    const p: Peer = { pc, pending: [], initialLocal: certificate ? 'replacement' : 'first', localIce: [],
+      descriptions: Promise.resolve(), ignoreOffer: false, slots: new Map(),
       receivers: new Map(), maps: new Map(), seen: new Set(), wired: new Set() };
     this.peers.set(id, p);
     const current = () => this.peers.get(id) === p;
@@ -171,15 +177,17 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
       // implicit path can try to apply a fingerprint before its DTLS identity exists.
       const offer = await pc.createOffer();
       if (!current()) return;
-      await pc.setLocalDescription(offer);
+      if (!await this.applyLocal(id, p, offer, () => this.connectToPeer(id))) return;
       if (current() && pc.localDescription?.type === 'offer') {
         await signalingService.sendOfferTo(id, signalingSdp(pc.localDescription.sdp));
         if (current()) this.announce(p);
       }
     });
     pc.onicecandidate = ({ candidate }) => {
-      if (current() && candidate) void signalingService.sendIceCandidateTo(id, candidate.candidate, candidate.sdpMid, candidate.sdpMLineIndex)
-        .catch(e => this.fail(id, p, e));
+      if (!current() || !candidate) return;
+      if (p.initialLocal === 'applied') this.sendIce(id, p, candidate);
+      else if (p.localIce.length < 128) p.localIce.push(candidate);
+      else this.fail(id, p, 'Too many pending local ICE candidates');
     };
     pc.oniceconnectionstatechange = () => {
       if (!current()) return;
@@ -203,7 +211,33 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
       p.receivers.set(mid, event);
       try { this.bindReceiver(p, mid); } catch (e) { this.fail(id, p, e); }
     };
-    return pc;
+    return p;
+  }
+  private sendIce(id: string, p: Peer, c: RTCIceCandidate) {
+    void signalingService.sendIceCandidateTo(id, c.candidate, c.sdpMid, c.sdpMLineIndex).catch(e => this.fail(id, p, e));
+  }
+  private async applyLocal(id: string, p: Peer, description: RTCSessionDescriptionInit, restart: () => Promise<void>) {
+    try {
+      await p.pc.setLocalDescription(description);
+    } catch (error) {
+      if (this.peers.get(id) !== p) return false;
+      // Chromium can generate a first SDP fingerprint before the native transport has
+      // its identity. That PC is unusable; never replace a signaled or pinned identity.
+      if (p.initialLocal !== 'first' || p.fingerprint || p.secure?.ready || !(error instanceof DOMException) ||
+          error.name !== 'OperationError' || !/Fingerprint provided but no identity available\./i.test(error.message)) throw error;
+      const algorithm: EcKeyGenParams = { name: 'ECDSA', namedCurve: 'P-256' };
+      const cert = await RTCPeerConnection.generateCertificate(algorithm);
+      if (this.peers.get(id) !== p) return false;
+      const replacement = this.newPeer(id, cert);
+      replacement.pending = p.pending.splice(0); // Remote ICE still belongs to the original, unchanged offer.
+      this.closeTransport(p);                   // Never signal candidates from the abandoned local transport.
+      try { await restart(); } catch (e) { this.fail(id, replacement, e); }
+      return false;
+    }
+    if (this.peers.get(id) !== p) return false;
+    p.initialLocal = 'applied';
+    for (const c of p.localIce.splice(0)) this.sendIce(id, p, c);
+    return true;
   }
   private setup(id: string, p: Peer, dc: RTCDataChannel, initiator: boolean) {
     if (p.secure || dc.label !== ROOM_CHANNEL || !dc.ordered || dc.maxPacketLifeTime !== null || dc.maxRetransmits !== null) {
@@ -299,10 +333,10 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       if (this.peers.get(id) !== p) return;
       p.pendingMediaOffer = undefined;
-      for (const c of p.pending.splice(0)) await pc.addIceCandidate(c);
       const answer = await pc.createAnswer();
       if (this.peers.get(id) !== p) return;
-      await pc.setLocalDescription(answer);
+      if (!await this.applyLocal(id, p, answer, () => this.handleOffer(id, sdp))) return;
+      for (const c of p.pending.splice(0)) await pc.addIceCandidate(c);
       if (this.peers.get(id) === p && pc.localDescription?.type === 'answer') {
         await signalingService.sendAnswerTo(id, signalingSdp(pc.localDescription.sdp));
         if (this.peers.get(id) === p) this.announce(p);
@@ -323,7 +357,7 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
   async handleIceCandidate(id: string, candidate: string, sdpMid: string | null, sdpMLineIndex: number | null) {
     const p = this.getPeer(id), c = { candidate, sdpMid, sdpMLineIndex };
     if (p.ignoreOffer) return;
-    if (!p.pc.remoteDescription || p.pendingMediaOffer !== undefined) {
+    if (p.initialLocal !== 'applied' || !p.pc.remoteDescription || p.pendingMediaOffer !== undefined) {
       if (p.pending.length >= 128) { this.fail(id, p, 'Too many pending ICE candidates'); return; }
       p.pending.push(c); return;
     }
@@ -450,21 +484,24 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
   }
   getBufferedAmount(id: string) { return this.peers.get(id)?.secure?.bufferedAmount ?? 0; }
   onBufferedAmountLow(id: string, cb: () => void) { this.peers.get(id)?.secure?.whenWritable(cb); }
+  private closeTransport(p: Peer) {
+    p.pendingMediaOffer = undefined;
+    p.pending.length = p.localIce.length = 0;
+    p.secure?.close();
+    p.pc.ontrack = p.pc.onicecandidate = p.pc.ondatachannel = p.pc.oniceconnectionstatechange = p.pc.onnegotiationneeded = null;
+    p.pc.close();
+  }
   closePeerConnection(id: string) {
     const p = this.peers.get(id);
     if (!p) return;
     this.peers.delete(id);
-    p.pendingMediaOffer = undefined;
-    p.pending.length = 0;
     if (!this.hasOpenDataChannels) {
       ++this.generation;
       for (const { track } of this.tracks.values()) track.stop();
       this.tracks.clear();
     }
     const wasReady = p.secure?.ready;
-    p.secure?.close();
-    p.pc.ontrack = p.pc.onicecandidate = p.pc.ondatachannel = p.pc.oniceconnectionstatechange = p.pc.onnegotiationneeded = null;
-    p.pc.close();
+    this.closeTransport(p);
     if (wasReady) void signalingService.reportConnectionClosed(id).catch(e => console.warn('Could not report peer closure:', e));
     this.emit('onDataChannelClose', id);
     this.emit('onPeerDisconnected', id);

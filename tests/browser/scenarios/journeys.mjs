@@ -587,7 +587,32 @@ async function teardown(d) {
   check('same-document leave stopped capture, workers and PCs; new identities and empty chat/transfers; previous room credential refused');
 }
 
+async function identityRecovery(d) {
+  const host = await d.peer('host'), guest = await d.peer('guest');
+  for (const [endpoint, type] of [[host, 'answer'], [guest, 'offer']]) {
+    await endpoint.page.addInitScript(type => {
+      const apply = RTCPeerConnection.prototype.setLocalDescription;
+      window.fixtureMissingIdentity = 0;
+      RTCPeerConnection.prototype.setLocalDescription = function (description) {
+        if (description?.type === type && !this.localDescription && !window.fixtureMissingIdentity) {
+          window.fixtureMissingIdentity++;
+          return Promise.reject(new DOMException('Fingerprint provided but no identity available.', 'OperationError'));
+        }
+        return apply.call(this, description);
+      };
+    }, type);
+  }
+  const link = await createRoom(host, d.origin);
+  await join(guest, link);
+  await protectedMesh(host, guest);
+  for (const e of [host, guest]) assert.equal(await e.page.evaluate(() => window.fixtureMissingIdentity), 1);
+  await chat(host, [guest], unique('fresh-data-transport'));
+  await chat(guest, [host], unique('fresh-data-reply'));
+  check('both first native descriptions failed; replacement transports admitted the intended peer and delivered protected chat');
+}
+
 export const journeys = {
+  'identity-recovery': identityRecovery,
   admission, delivery, reconnect, media, watch, mesh, 'watch-unplayable': unplayableMovie,
   'late-media': (d, movie) => lateContent(d, movie, 'media'),
   'late-watch': (d, movie) => lateContent(d, movie, 'watch'),
