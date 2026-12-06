@@ -9,14 +9,18 @@ updates:
         patterns: ['*']
 
   - package-ecosystem: nuget
-    directories:
-      - /server/Sendie.Server
-      - /server/Sendie.Server.Tests
+    directory: /server/Sendie.Server
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: nuget
+    directory: /server/Sendie.Server.Tests
     schedule:
       interval: weekly
     groups:
-      server-dependencies:
+      server-test-dependencies:
         patterns: ['*']
+        update-types: [minor, patch]
 
   - package-ecosystem: docker
     directory: /client
