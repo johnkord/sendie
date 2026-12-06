@@ -17,6 +17,7 @@ public class SessionService : ISessionService, IDisposable
     private readonly ConcurrentDictionary<string, Admission> _admissions = new();
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly ConcurrentDictionary<string, List<Peer>> _sessionPeers = new();
+    private readonly ConcurrentDictionary<string, string> _roomByConnection = new();
     private readonly ConcurrentDictionary<string, string> _connectionToUserId = new();  // ConnectionId -> UserId mapping
     // Per-session set of canonicalized connection-pair tuples. Using
     // ConcurrentDictionary as a set so concurrent writers cannot corrupt
@@ -253,77 +254,43 @@ public class SessionService : ISessionService, IDisposable
 
     private Peer? AddPeerToSessionInternal(string sessionId, string connectionId, string? userId)
     {
-        if (!_sessions.TryGetValue(sessionId, out var session))
-            return null;
-
-        var now = UtcNow;
-
-        // Check absolute expiration
-        if (now > session.AbsoluteExpiresAt)
-        {
-            RemoveSession(sessionId);
-            return null;
-        }
-
-        // Check normal expiration (but allow if there are active connections)
-        if (session.ExpiresAt < now && session.ConnectedPeerPairs == 0)
-        {
-            RemoveSession(sessionId);
-            return null;
-        }
-
-        if (!_sessionPeers.TryGetValue(sessionId, out var peers))
-        {
-            peers = new List<Peer>();
-            _sessionPeers[sessionId] = peers;
-        }
+        if (!_sessionPeers.TryGetValue(sessionId, out var peers)) return null;
 
         Peer peer;
-        // Take the lock for the entire check+insert. Pre-lock checks would
-        // race with concurrent joins (allowing MaxPeers+N) and concurrent
-        // LockSession calls (slipping a peer through during a lock).
         lock (peers)
         {
-            if (peers.Count >= session.MaxPeers)
+            if (!_sessions.TryGetValue(sessionId, out var session)) return null;
+            var now = UtcNow;
+            if (GetEffectiveAbsoluteMax(session) <= now ||
+                (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now))
+            {
+                RemoveSession(sessionId);
                 return null;
+            }
 
-            // Re-read session to get freshest IsLocked under the lock; the
-            // ConcurrentDictionary read is atomic but we still want it after
-            // we hold the per-session insert lock to avoid TOCTOU.
-            if (!_sessions.TryGetValue(sessionId, out var fresh)) return null;
+            if (peers.Count >= session.MaxPeers) return null;
             var isInitiator = peers.Count == 0;
-            if (!isInitiator && fresh.IsLocked) return null;
-
+            if (!isInitiator && session.IsLocked) return null;
+            if (!_roomByConnection.TryAdd(connectionId, sessionId)) return null;
             peer = new Peer(connectionId, sessionId, isInitiator);
             peers.Add(peer);
+            if (!string.IsNullOrEmpty(userId)) _connectionToUserId[connectionId] = userId;
+            ExtendSession(sessionId);
+            ClearSessionEmpty(sessionId);
         }
-
-        // Track user ID for this connection (for host identification)
-        if (!string.IsNullOrEmpty(userId))
-        {
-            _connectionToUserId[connectionId] = userId;
-        }
-
-        // Extend session and clear empty flag when peer joins
-        ExtendSession(sessionId);
-        ClearSessionEmpty(sessionId);
 
         return peer;
     }
 
     public void RemovePeerFromSession(string sessionId, string connectionId)
     {
-        // Clean up user ID mapping
-        _connectionToUserId.TryRemove(connectionId, out _);
-
-        // Forget any pair entries that involved this connection.
-        ForgetConnection(sessionId, connectionId);
-
         if (_sessionPeers.TryGetValue(sessionId, out var peers))
         {
             lock (peers)
             {
-                peers.RemoveAll(p => p.ConnectionId == connectionId);
+                if (peers.RemoveAll(p => p.ConnectionId == connectionId) == 0) return;
+                ForgetConnection(sessionId, connectionId);
+                ReleaseConnection(sessionId, connectionId);
 
                 // Check if session is now empty
                 if (peers.Count == 0)
@@ -348,14 +315,18 @@ public class SessionService : ISessionService, IDisposable
 
     public Peer? GetPeerByConnectionId(string connectionId)
     {
-        foreach (var peers in _sessionPeers.Values)
+        if (!_roomByConnection.TryGetValue(connectionId, out var room) ||
+            !_sessionPeers.TryGetValue(room, out var peers)) return null;
+
+        // The index locates the roster. Only current membership under its lock authorizes a peer.
+        lock (peers)
         {
-            lock (peers)
-            {
-                var peer = peers.FirstOrDefault(p => p.ConnectionId == connectionId);
-                if (peer != null)
-                    return peer;
-            }
+            if (!_sessions.TryGetValue(room, out var session)) return null;
+            var now = UtcNow;
+            if (GetEffectiveAbsoluteMax(session) <= now ||
+                (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now)) return null;
+            foreach (var peer in peers)
+                if (peer.ConnectionId == connectionId) return peer;
         }
         return null;
     }
@@ -491,16 +462,25 @@ public class SessionService : ISessionService, IDisposable
         // by the next Record/Forget call. Acceptable convergence for a count.
     }
 
+    // Called under the owning roster lock, before another room may claim the connection.
+    private void ReleaseConnection(string room, string connectionId)
+    {
+        _connectionToUserId.TryRemove(connectionId, out _);
+        _roomByConnection.TryRemove(new KeyValuePair<string, string>(connectionId, room));
+    }
+
     private void RemoveSession(string id)
     {
-        _sessions.TryRemove(id, out _);
-        if (_sessionPeers.TryRemove(id, out var peers))
+        if (!_sessionPeers.TryGetValue(id, out var peers)) return;
+        lock (peers)
         {
-            foreach (var peer in peers)
-                _connectionToUserId.TryRemove(peer.ConnectionId, out _);
+            _sessions.TryRemove(id, out _);
+            foreach (var peer in peers) ReleaseConnection(id, peer.ConnectionId);
+            peers.Clear();
+            _sessionPeers.TryRemove(id, out _);
+            _pairs.TryRemove(id, out _);
+            _admissions.TryRemove(id, out _);
         }
-        _pairs.TryRemove(id, out _);
-        _admissions.TryRemove(id, out _);
     }
 
     private void CleanupExpiredSessions(object? state)
