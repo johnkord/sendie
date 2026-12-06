@@ -24,3 +24,15 @@ What this does **not** test: a real Discord exchange, physical device permission
 Run the optional Chromium [forwarding benchmark](../../docs/preview-measurements.md) with `node tests/browser/run.mjs --benchmark-forwarding` from the checkout root.
 
 The `late-media` journey delays the late viewer's ordered data-channel delivery independently of signaling. An active sender's media offer may arrive before invite acceptance on the other path: no receiver should be exposed early, and the viewer must still hear the protected tone after admission.
+
+## Reviewing a room transition
+
+When changing consent, moderation or resource ownership, pick one ordinary event that can overlap the action: a disconnect, expiry, cancellation or late reply. **If the action never succeeds, who is still waiting, who releases them, and what can they actually do next?** Then let the old completion arrive. It must not revive a retired permission or undo a newer decision.
+
+| Arrange the overlap | Check the result on the other side | Smallest useful evidence |
+|---|---|---|
+| Two viewers accept a movie; one player cannot decode it. | The host stops waiting, the other viewer can play, and the failed viewer can still chat. A byte receipt alone proves none of these. | `node tests/browser/run.mjs chrome firefox --cases=watch-unplayable` |
+| Host signaling drops during a kick; the old call later succeeds or fails. | Admissions stay paused. The host sees a usable recovery action, not a pending spinner or an unverified new invite. | `npm --prefix client test -- --run roomSession.test.ts` |
+| A room expires before its connection leaves. | The same connection can join a fresh room immediately; delayed cleanup cannot evict its new membership. Don't call a cleanup-triggering getter to make the test pass. | `dotnet test server/Sendie.Server.Tests -c Release --filter FullyQualifiedName~LeavingAnExpiredRoomReleasesTheConnectionForANewRoom` |
+
+For a regression, run the same observation on the base and candidate when practical. Use the real built app for user-visible claims; keep a deterministic clock or deferred reply for an exact ordering. Record which layer passed and which wasn't tested. Keep diagnostics synthetic and allowlisted; never attach raw SDP, invites, cookies, account IDs or personal files.
