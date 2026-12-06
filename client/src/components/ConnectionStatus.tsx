@@ -1,6 +1,9 @@
+import { useState } from 'react';
+import { roomDiagnostic, roomStages } from '../services/roomStatus';
 import type { ConnectionStatus } from '../types';
 
 interface ConnectionStatusProps {
+  stage?: keyof typeof roomStages;
   status: ConnectionStatus;
   sessionId: string | null;
   connectedPeerCount: number;
@@ -23,8 +26,15 @@ export function ConnectionStatusDisplay({
   sessionId, 
   connectedPeerCount,
   maxPeers,
-  error 
+  error, stage
 }: ConnectionStatusProps) {
+  const [copyResult, setCopyResult] = useState('');
+  async function copyDiagnostic() {
+    try {
+      await navigator.clipboard.writeText(roomDiagnostic(stage));
+      setCopyResult('Diagnostic copied');
+    } catch { setCopyResult('Clipboard unavailable'); }
+  }
   const config = statusConfig[status];
   const isRateLimitError = error?.includes('wait') || error?.includes('⏱️');
   // Pulse the indicator while we're not in a settled state. Tiny detail
@@ -46,6 +56,15 @@ export function ConnectionStatusDisplay({
           </span>
         )}
       </div>
+
+      {stage && (
+        <div className="mt-3 text-sm text-slate-300">
+          <p role="status">{roomStages[stage][0]}</p>
+          <p className="mt-1 text-xs text-slate-400">{roomStages[stage][1]}</p>
+          <button type="button" className="mt-2 text-xs text-purple-300 underline" onClick={copyDiagnostic}>Copy diagnostic</button>
+          <span className="ml-2 text-xs" role="status">{copyResult}</span>
+        </div>
+      )}
 
       {sessionId && (
         <p className="mt-2 text-xs text-slate-500">

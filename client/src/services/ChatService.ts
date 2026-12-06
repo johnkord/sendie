@@ -5,13 +5,13 @@ import { useAppStore } from '../stores/appStore';
  * In-memory chat for the current session. Owns:
  *   - the per-session list of messages (cleared on session leave)
  *   - the inbound rate limit so a malicious peer cannot flood the UI
- *   - send/broadcast over the dedicated 'chat' data channel
+ *   - send/broadcast as protected chat records
  *
  * Out of scope: persistence beyond the session, markdown rendering,
  * inline previews, search, reactions and typing indicators.
  *
- * The chat data channel is separate from the file-transfer channel so
- * a multi-MB transfer in flight does not delay typing.
+ * Chat and files share the same ordered room data channel per peer. A file
+ * transfer can delay a chat message.
  */
 
 export interface ChatMessage {

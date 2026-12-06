@@ -88,7 +88,13 @@ export class SecurePeerChannel {
     clearTimeout(this.handshakeTimer);
     this.handshakeTimer = setTimeout(() => this.fail('Room authentication timed out. Ask the host for a current invite.'), 60000);
     const { certificate, privateKey } = this.trust.credential;
-    const cert = await this.rpc('identity', { certificate, privateKey });
+    const seed = privateKey.slice();
+    let cert: unknown;
+    try {
+      cert = await this.rpc('identity', { certificate, privateKey: seed }, [seed.buffer]);
+    } finally {
+      if (seed.byteLength) seed.fill(0);
+    }
     if (!(cert instanceof Uint8Array) || cert.length < 2 || cert.length > 16384) throw new Error('Invalid local peer certificate');
     const code = hex(await crypto.subtle.digest('SHA-256', new Uint8Array(cert)));
     if (this.closed) return;
@@ -104,14 +110,21 @@ export class SecurePeerChannel {
     this.trust.expectedPin = pin;
     void this.tryPin().catch(e => this.fail(e.message));
   }
-  private rpc(op: string, value?: unknown): Promise<unknown> {
+  private rpc(op: string, value?: unknown, transfer?: Transferable[]): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error('Peer connection closed'));
     if (this.pending.size >= 512) return Promise.reject(new Error('Protected connection exceeded its operation budget'));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail('The protected peer worker stopped responding.'), 15000);
       this.pending.set(id, { resolve, reject, timer });
-      this.worker.postMessage({ id, op, value });
+      try {
+        if (transfer) this.worker.postMessage({ id, op, value }, transfer);
+        else this.worker.postMessage({ id, op, value });
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
   private async receiveWire(payload: unknown) {

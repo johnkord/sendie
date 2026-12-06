@@ -52,6 +52,7 @@ async function admission(d) {
   await button(host.page, /Back to App/).click();
   check('admin add, persisted reload and remove; anonymous admin and create refused');
   const link = await createRoom(host, d.origin);
+  assert.ok(await upload(host.page).isEnabled(), 'admitted host can queue files before a guest joins');
   const { id, k } = readInvite(link, d.origin);
   const oldLinks = [`${d.origin}/s/${id}#k=${k}`, `${d.origin}/v2/s/${id}#k=${k}`];
   for (const old of oldLinks) {
@@ -272,12 +273,40 @@ async function watch(d, movie) {
   check('host play, pause, seek, rate and leave propagated to the follower player');
 }
 
+async function unplayableMovie(d, movie) {
+  const { a, b, link } = await twoPeers(d);
+  const c = await d.peer('late');
+  await join(c, link);
+  await protectedMesh(a, b, c);
+  // A local policy gives exactly one viewer a real media-load error for the same valid movie.
+  await c.page.evaluate(() => {
+    const policy = document.createElement('meta');
+    policy.httpEquiv = 'Content-Security-Policy';
+    policy.content = "media-src 'none'";
+    document.head.append(policy);
+  });
+  await Promise.all([expectDialog(c, t => t.includes('watch party')), startMovie(a, b, movie)]);
+  await c.page.getByText('This browser could not play the forwarded movie.').waitFor();
+  await a.page.getByTitle('2 of 2 peers ready').waitFor();
+  await a.page.getByText('Sending to viewers...', { exact: true }).waitFor({ state: 'hidden' });
+  await button(c.page, 'Decline').click();
+  await chat(c, [a, b], unique('left-watch-party'));
+  const play = a.page.getByTitle('Play (synced for everyone)');
+  if (await play.isVisible()) await play.click();
+  await b.page.waitForFunction(() => {
+    const video = document.querySelector('video[src^="blob:"]');
+    return video && !video.paused && video.currentTime > 0.4;
+  });
+  check('a decoder failure releases the host and playable viewer; the third participant can leave the party and chat');
+}
+
 async function mesh(d) {
   const { a, b, link } = await twoPeers(d);
   assert.equal(await b.page.getByTitle('Kick from session').count(), 0);
   await a.page.getByTitle('Everyone can send files').click();
   await b.page.getByText('Only the host can send files in this session', { exact: true }).first().waitFor();
   assert.ok(await upload(b.page).isDisabled());
+  await b.page.getByText('Send a chat message or wait for a file offer from the host.').waitFor();
   assert.ok(await upload(a.page).isEnabled());
   await a.page.getByTitle('Only you can send files').click();
   await b.page.waitForFunction(() => !document.querySelector('input[type=file][multiple]').disabled);
@@ -286,6 +315,7 @@ async function mesh(d) {
   const c = await d.peer('late');
   await join(c, link, { success: false });
   await c.page.getByText(/locked.*prevented|Session is locked/i).first().waitFor();
+  assert.ok(await upload(c.page).isDisabled(), 'locked-room refusal must disable file selection');
   await noContent(c);
   await button(c.page, 'Leave session').click();
   await c.page.waitForURL(d.origin + '/');
@@ -384,6 +414,7 @@ async function mesh(d) {
       const s = window.__fullAppObservation.snapshot();
       return !s.livePCs && !s.channelWrites.length && s.workers.every(w => w.closed) && !s.locallyCapturing && !s.attachedReceivers;
     });
+    await guest.page.getByText('Waiting for the original host', { exact: true }).waitFor();
     assert.equal(await guest.page.getByPlaceholder('Message. Enter to send.').count(), 0);
     return (await snapshot(guest.page)).wire;
   }));
@@ -540,7 +571,7 @@ async function teardown(d) {
 }
 
 export const journeys = {
-  admission, delivery, reconnect, media, watch, mesh,
+  admission, delivery, reconnect, media, watch, mesh, 'watch-unplayable': unplayableMovie,
   'late-media': (d, movie) => lateContent(d, movie, 'media'),
   'late-watch': (d, movie) => lateContent(d, movie, 'watch'),
   'missing-transform': d => capabilityFailure(d, 'missingTransform'),

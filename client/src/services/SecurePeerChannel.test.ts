@@ -8,7 +8,17 @@ class TestWorker {
   constructor() { TestWorker.latest = this; }
   onmessage: ((e: MessageEvent) => void) | null = null;
   terminate = vi.fn();
-  postMessage = vi.fn(({ id, op }: { id: number; op: string; value?: unknown }) => {
+  rejectIdentity = false;
+  identitySeed?: Uint8Array;
+  postMessage = vi.fn((message: { id: number; op: string; value?: unknown }, transfer?: Transferable[]) => {
+    const { id, op } = message;
+    if (op === 'identity') {
+      const { privateKey } = message.value as { privateKey: Uint8Array };
+      expect(transfer).toEqual([privateKey.buffer]);
+      this.identitySeed = privateKey;
+      if (this.rejectIdentity) throw new Error('Could not post worker message');
+      structuredClone(privateKey, { transfer });
+    }
     queueMicrotask(() => this.onmessage?.(new MessageEvent('message', {
       data: { id, result: op === 'identity' ? Uint8Array.of(0x30, 1, 2) : undefined },
     })));
@@ -16,7 +26,7 @@ class TestWorker {
   emit(event: string, value?: unknown) { this.onmessage?.(new MessageEvent('message', { data: { event, value } })); }
 }
 const hash = async (v: Uint8Array) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', v)), b => b.toString(16).padStart(2, '0')).join('');
-async function fixture(role: PeerTrust['role']) {
+async function fixture(role: PeerTrust['role'], rejectIdentity = false) {
   const pc = new RTCPeerConnection(), dc = pc.createDataChannel(ROOM_CHANNEL);
   const own = Uint8Array.of(0x30, 1, 2), other = Uint8Array.of(0x30, 3, 4);
   const ourPin = await hash(own), theirPin = await hash(other);
@@ -30,14 +40,16 @@ async function fixture(role: PeerTrust['role']) {
   const admit = vi.fn((pin, bearer) => pin === theirPin && bearer === invite.bearer);
   const applyRoster = vi.fn();
   const send = vi.spyOn(dc, 'send');
+  const ownerKey = Uint8Array.of(9);
   const channel = new SecurePeerChannel(dc, pc, 'room', 'local', 'remote', false, {
-    role, credential: { pin: ourPin, certificate: own, privateKey: Uint8Array.of(9) }, invite: () => invite,
+    role, credential: { pin: ourPin, certificate: own, privateKey: ownerKey }, invite: () => invite,
     expectedPin: role === 'pinned-host' ? theirPin : undefined, admit, applyRoster,
   }, events);
+  TestWorker.latest.rejectIdentity = rejectIdentity;
   dc.onopen?.call(dc, new Event('open'));
-  await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(rejectIdentity ? events.failed : send).toHaveBeenCalledOnce());
   const deliverCertificate = () => dc.onmessage?.call(dc, new MessageEvent('message', { data: other.buffer }));
-  return { channel, events, send, worker: TestWorker.latest, admit, applyRoster, invite, theirPin, deliverCertificate, receiveCertificate: async () => {
+  return { channel, ownerKey, events, send, worker: TestWorker.latest, admit, applyRoster, invite, theirPin, deliverCertificate, receiveCertificate: async () => {
     deliverCertificate();
     await vi.waitFor(() => expect(events.pinned).toHaveBeenCalledOnce());
     TestWorker.latest.emit('ready');
@@ -46,6 +58,19 @@ async function fixture(role: PeerTrust['role']) {
 describe('v3 invite peer gate', () => {
   beforeEach(() => { vi.stubGlobal('Worker', TestWorker); vi.stubGlobal('RTCRtpScriptTransform', class {}); });
   afterEach(() => vi.unstubAllGlobals());
+  it('transfers a detached peer copy while preserving the room credential for the next peer', async () => {
+    const { worker, ownerKey, channel } = await fixture('admitting-host');
+    expect(worker.identitySeed?.byteLength).toBe(0);
+    expect([...ownerKey]).toEqual([9]);
+    channel.close();
+    expect([...ownerKey]).toEqual([9]);
+  });
+  it('clears an undetached copy when posting fails, and retains the room owner’s seed', async () => {
+    const { worker, ownerKey, send } = await fixture('admitting-host', true);
+    expect(Array.from(worker.identitySeed!)).toEqual([0]);
+    expect(Array.from(ownerKey)).toEqual([9]);
+    expect(send).not.toHaveBeenCalled();
+  });
   it('never treats missing, ambiguous, or truncated DTLS fingerprints as a verified transport', () => {
     expect(dtlsFingerprint(sdp + sdp)).toBe(`sha-256 ${fingerprint}`);
     for (const value of ['', 'a=fingerprint:sha-256 aa:aa', sdp + sdp.replace(/aa/g, 'bb'), sdp + 'a=fingerprint:sha-1 aa:aa']) {

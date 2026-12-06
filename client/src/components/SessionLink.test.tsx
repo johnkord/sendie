@@ -16,3 +16,16 @@ it('copies exactly the displayed private invitation, including after revocation'
   await screen.findByText('✓');
   expect(writeText.mock.calls).toEqual([[first], [second]]);
 });
+
+it('shares only the displayed invite and leaves Copy available on cancellation', async () => {
+  const share = vi.fn().mockRejectedValue(new DOMException('Cancelled', 'AbortError'));
+  Object.defineProperty(navigator, 'share', { configurable: true, value: share });
+  try {
+    const { rerender } = render(<SessionLink shareUrl="https://room.invalid/#old" />);
+    rerender(<SessionLink shareUrl="https://room.invalid/#current" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await vi.waitFor(() => expect(share).toHaveBeenCalledWith({ url: 'https://room.invalid/#current' }));
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeVisible();
+    expect(screen.queryByText(/manually/)).toBeNull();
+  } finally { Reflect.deleteProperty(navigator, 'share'); }
+});

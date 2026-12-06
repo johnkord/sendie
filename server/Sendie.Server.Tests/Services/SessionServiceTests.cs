@@ -44,6 +44,35 @@ public class SessionServiceTests : IDisposable
         sessions.ValidateSecret(room.Id, room.Secret).Should().BeFalse();
     }
 
+    [Fact]
+    public void ConnectionBelongsToAtMostOneRosterAndCanBeReusedAfterRemoval()
+    {
+        var rooms = Enumerable.Range(0, 8).Select(i => _sut.CreateSession("owner")).ToArray();
+        Parallel.ForEach(rooms, room => _sut.AddPeerToSession(room.Id, "shared"));
+        var owner = rooms.Single(room => _sut.GetPeersInSession(room.Id).Count == 1);
+        var next = rooms.First(room => room != owner);
+        _sut.GetPeerByConnectionId("shared")!.SessionId.Should().Be(owner.Id);
+        _sut.RemovePeerFromSession(owner.Id, "shared");
+        _sut.GetPeerByConnectionId("shared").Should().BeNull();
+        _sut.AddPeerToSession(next.Id, "shared").Should().NotBeNull();
+        _sut.RemovePeerFromSession(owner.Id, "shared");
+        _sut.GetPeerByConnectionId("shared")!.SessionId.Should().Be(next.Id);
+    }
+
+    [Fact]
+    public void ExpiredRosterCannotAuthorizeAnIndexedConnectionBeforeCleanup()
+    {
+        var clock = new Clock();
+        using var rooms = new SessionService(null, new byte[32], clock);
+        var old = rooms.CreateSession("owner");
+        rooms.AddPeerToSession(old.Id, "member");
+        clock.Now = clock.Now.AddMinutes(31);
+        rooms.GetPeerByConnectionId("member").Should().BeNull();
+        rooms.GetSession(old.Id).Should().BeNull();
+        var fresh = rooms.CreateSession("owner");
+        rooms.AddPeerToSession(fresh.Id, "member").Should().NotBeNull();
+    }
+
     #region CreateSession Tests
 
     [Fact]

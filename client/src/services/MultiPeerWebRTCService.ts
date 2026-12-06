@@ -40,7 +40,7 @@ class RoomEvents<E extends { [K in keyof E]: unknown[] }> {
 }
 type Peer = {
   pc: RTCPeerConnection; secure?: SecurePeerChannel; pending: RTCIceCandidateInit[];
-  makingOffer: boolean; ignoreOffer: boolean; fingerprint?: string;
+  descriptions: Promise<void>; ignoreOffer: boolean; fingerprint?: string;
   slots: Map<MediaSourceKind, Slot>; receivers: Map<string, RTCTrackEvent>;
   maps: Map<string, Mapping>; seen: Set<number>; wired: Set<string>;
 };
@@ -161,21 +161,18 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
       iceServers: this.iceServers, bundlePolicy: 'max-bundle', encodedInsertableStreams: true,
     };
     const pc = new RTCPeerConnection(config);
-    const p: Peer = { pc, pending: [], makingOffer: false, ignoreOffer: false, slots: new Map(),
+    const p: Peer = { pc, pending: [], descriptions: Promise.resolve(), ignoreOffer: false, slots: new Map(),
       receivers: new Map(), maps: new Map(), seen: new Set(), wired: new Set() };
     this.peers.set(id, p);
     const current = () => this.peers.get(id) === p;
-    pc.onnegotiationneeded = async () => {
-      if (!current()) return;
-      try {
-        p.makingOffer = true;
-        await pc.setLocalDescription();
-        if (current() && pc.localDescription) {
-          await signalingService.sendOfferTo(id, signalingSdp(pc.localDescription.sdp));
-          if (current()) this.announce(p);
-        }
-      } catch (e) { this.fail(id, p, e); } finally { p.makingOffer = false; }
-    };
+    pc.onnegotiationneeded = () => this.queueDescription(id, p, async () => {
+      if (pc.signalingState !== 'stable') return;
+      await pc.setLocalDescription();
+      if (current() && pc.localDescription?.type === 'offer') {
+        await signalingService.sendOfferTo(id, signalingSdp(pc.localDescription.sdp));
+        if (current()) this.announce(p);
+      }
+    });
     pc.onicecandidate = ({ candidate }) => {
       if (current() && candidate) void signalingService.sendIceCandidateTo(id, candidate.candidate, candidate.sdpMid, candidate.sdpMLineIndex)
         .catch(e => this.fail(id, p, e));
@@ -266,32 +263,41 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
     this.fail(id, p, 'The peer’s transport identity changed. Verification has been cleared.');
     return false;
   }
+  // Keep both steps of answering an offer together. A local negotiationneeded
+  // callback between setRemoteDescription and setLocalDescription can otherwise
+  // consume the pending remote offer and send the answer as a new offer.
+  private queueDescription(id: string, peer: Peer, operation: () => Promise<void>) {
+    peer.descriptions = peer.descriptions.then(async () => {
+      if (this.peers.get(id) === peer) await operation();
+    }).catch(error => this.fail(id, peer, error));
+    return peer.descriptions;
+  }
+
   async handleOffer(id: string, sdp: string) {
     const p = this.getPeer(id), pc = p.pc;
-    p.ignoreOffer = this.localId >= id && (p.makingOffer || pc.signalingState !== 'stable');
-    if (p.ignoreOffer) return;
-    if (!this.checkFingerprint(id, p, sdp)) return;
-    try {
+    await this.queueDescription(id, p, async () => {
+      p.ignoreOffer = this.localId >= id && pc.signalingState !== 'stable';
+      if (p.ignoreOffer || !this.checkFingerprint(id, p, sdp)) return;
       await pc.setRemoteDescription({ type: 'offer', sdp });
       if (this.peers.get(id) !== p) return;
       for (const c of p.pending.splice(0)) await pc.addIceCandidate(c);
       await pc.setLocalDescription();
-      if (this.peers.get(id) === p && pc.localDescription) {
+      if (this.peers.get(id) === p && pc.localDescription?.type === 'answer') {
         await signalingService.sendAnswerTo(id, signalingSdp(pc.localDescription.sdp));
-        this.announce(p);
+        if (this.peers.get(id) === p) this.announce(p);
       }
-    } catch (e) { this.fail(id, p, e); }
+    });
   }
   async handleAnswer(id: string, sdp: string) {
     const p = this.peers.get(id);
     if (!p) return;
-    if (!this.checkFingerprint(id, p, sdp)) return;
-    try {
+    await this.queueDescription(id, p, async () => {
+      if (!this.checkFingerprint(id, p, sdp)) return;
       await p.pc.setRemoteDescription({ type: 'answer', sdp });
       if (this.peers.get(id) !== p) return;
       for (const c of p.pending.splice(0)) await p.pc.addIceCandidate(c);
       this.announce(p);
-    } catch (e) { this.fail(id, p, e); }
+    });
   }
   async handleIceCandidate(id: string, candidate: string, sdpMid: string | null, sdpMLineIndex: number | null) {
     const p = this.getPeer(id), c = { candidate, sdpMid, sdpMLineIndex };
@@ -447,6 +453,10 @@ export class MultiPeerWebRTCService extends RoomEvents<EventArgs> {
     }
   }
   closeAllConnections() { for (const id of [...this.peers.keys()]) this.closePeerConnection(id); }
+  interruptRoom() {
+    ++this.generation;
+    this.closeAllConnections();
+  }
   resetRoom() {
     ++this.generation;
     this.authority = undefined; this.introductions.clear(); this.revoked.clear(); this.blockedIds.clear(); this.rotation = null;

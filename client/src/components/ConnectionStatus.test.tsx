@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { ConnectionStatusDisplay } from './ConnectionStatus';
 
 describe('ConnectionStatusDisplay', () => {
@@ -151,4 +151,14 @@ describe('ConnectionStatusDisplay', () => {
     const container = screen.getByText('Connected').closest('div')?.parentElement;
     expect(container?.textContent).not.toContain('error');
   });
+});
+
+it('copies the fixed local diagnosis without any displayed room identifier or error', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  render(<ConnectionStatusDisplay status="error" stage="error" sessionId="private-room-id"
+    connectedPeerCount={0} maxPeers={10} error="sensitive details" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostic' }));
+  await screen.findByText('Diagnostic copied');
+  expect(writeText.mock.calls).toEqual([['{"protocol":3,"stage":"error"}']]);
 });

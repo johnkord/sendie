@@ -1,7 +1,6 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
-using Microsoft.Extensions.Logging.Abstractions;
 using Sendie.Server.Hubs;
 using Sendie.Server.Models;
 using Sendie.Server.Services;
@@ -10,7 +9,14 @@ namespace Sendie.Server.Tests.Hubs;
 
 public sealed class SignalingHubTests : IDisposable
 {
-    private readonly SessionService _sessions = new(NullLogger<SessionService>.Instance);
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private readonly Clock _clock = new();
+    private readonly SessionService _sessions;
     private readonly Mock<IRateLimiterService> _limits = new();
     private readonly Mock<IHubCallerClients> _clients = new();
     private readonly Mock<IGroupManager> _groups = new();
@@ -19,6 +25,7 @@ public sealed class SignalingHubTests : IDisposable
 
     public SignalingHubTests()
     {
+        _sessions = new SessionService(null, new byte[32], _clock);
         _limits.Setup(l => l.IsAllowed(It.IsAny<string>(), It.IsAny<RateLimitPolicy>())).Returns(RateLimitResult.Allowed(1));
         _clients.Setup(c => c.OthersInGroup(It.IsAny<string>())).Returns(_others.Object);
         _clients.Setup(c => c.Group(It.IsAny<string>())).Returns(_group.Object);
@@ -75,6 +82,26 @@ public sealed class SignalingHubTests : IDisposable
         _groups.Verify(g => g.RemoveFromGroupAsync("guest", room.Id, default), Times.Once);
         _group.Verify(p => p.SendCoreAsync("OnPeerLeft", It.Is<object?[]>(a => (string?)a[0] == "guest"), default), Times.Once);
         (await guest.JoinSession(other.Id, other.Secret, 3)).Success.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LeavingAnExpiredRoomReleasesTheConnectionForANewRoom()
+    {
+        var oldRoom = _sessions.CreateSession("old-creator");
+        var hub = Hub("same-connection", "new-creator");
+        (await hub.JoinSession(oldRoom.Id, oldRoom.Secret, 3)).Success.Should().BeTrue();
+
+        _clock.Now = _clock.Now.AddMinutes(31);
+        await hub.LeaveSession();
+        var newRoom = _sessions.CreateSession("new-creator");
+        var joined = await hub.JoinSession(newRoom.Id, newRoom.Secret, 3);
+        joined.Success.Should().BeTrue();
+        joined.IsHost.Should().BeTrue();
+
+        // A late callback for the old roster must preserve the new account association.
+        _sessions.RemovePeerFromSession(oldRoom.Id, "same-connection");
+        (await hub.LockSession()).Success.Should().BeTrue();
+        _sessions.GetPeerByConnectionId("same-connection")!.SessionId.Should().Be(newRoom.Id);
     }
 
     [Fact]

@@ -122,7 +122,7 @@ describe('WatchPartyService forward receive protocol', () => {
     expect(sentMessages()).toEqual([]);
   });
 
-  it('accepts, commits, and acknowledges exact media bytes', async () => {
+  async function receiveMovie() {
     watchPartyService.setAcceptIncomingMedia(async () => true);
     emit(startMessage());
 
@@ -141,12 +141,52 @@ describe('WatchPartyService forward receive protocol', () => {
     });
     emit({ type: 'wp-file-end', sessionId: 'watch-session' });
 
-    await vi.waitFor(() => {
-      expect(sentMessages()).toContainEqual({
-        type: 'wp-file-ready',
-        sessionId: 'watch-session',
-      });
+    await vi.waitFor(() => expect(watchPartyService.getState().playbackUrl).toBe('blob:watch-party-test'));
+  }
+
+  it.each(['error', 'leave'] as const)('declines the completed movie once on %s before playback', async outcome => {
+    await receiveMovie();
+    const player = document.createElement('video');
+    Object.defineProperties(player, {
+      currentSrc: { configurable: true, value: 'blob:earlier-movie' }, readyState: { configurable: true, value: 0 },
+      error: { configurable: true, value: { code: 4 } },
     });
+    const detach = watchPartyService.attachVideoElement(player);
+    try {
+      player.dispatchEvent(new Event('error'));
+      expect(sentMessages().some(m => m.type === 'wp-file-decline')).toBe(false);
+      Object.defineProperty(player, 'currentSrc', { value: 'blob:watch-party-test' });
+      if (outcome === 'error') {
+        player.dispatchEvent(new Event('error'));
+        emit({ type: 'wp-timeline', seq: 1, sessionId: 'watch-session', hostPeerId: peerId,
+          playing: false, anchorMono: 1, anchorTime: 0, playbackRate: 1, hostMono: 1,
+          mediaName: 'clip.mp4', mediaDuration: 24 });
+        expect(watchPartyService.getState().error).toBe('This browser could not play the forwarded movie.');
+      } else watchPartyService.leave();
+      expect(sentMessages().filter(m => m.type === 'wp-file-decline')).toEqual([
+        { type: 'wp-file-decline', sessionId: 'watch-session' },
+      ]);
+      expect(harness.sendTo).toHaveBeenCalledWith(peerId, JSON.stringify({ type: 'wp-file-decline', sessionId: 'watch-session' }));
+      Object.defineProperties(player, { readyState: { value: 2 }, error: { value: null } });
+      player.dispatchEvent(new Event('loadeddata'));
+      watchPartyService.leave();
+      expect(sentMessages().filter(m => m.type === 'wp-file-ready')).toHaveLength(0);
+      expect(sentMessages().filter(m => m.type === 'wp-file-decline')).toHaveLength(1);
+    } finally { detach(); }
+  });
+
+  it('accepts, commits, and acknowledges exact media bytes', async () => {
+    await receiveMovie();
+    expect(sentMessages().some(message => message.type === 'wp-file-ready')).toBe(false);
+    const player = document.createElement('video');
+    Object.defineProperties(player, {
+      currentSrc: { value: 'blob:watch-party-test' }, readyState: { value: 2 },
+    });
+    const detach = watchPartyService.attachVideoElement(player);
+    player.dispatchEvent(new Event('canplay'));
+    expect(sentMessages().filter(message => message.type === 'wp-file-ready'))
+      .toEqual([{ type: 'wp-file-ready', sessionId: 'watch-session' }]);
+    detach();
     const state = watchPartyService.getState();
     expect(state.mode).toBe('local');
     expect(state.localFile?.name).toBe('clip.mp4');
