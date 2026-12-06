@@ -120,18 +120,8 @@ export function observeBrowser({ missingTransform }) {
         result.catch(err => {
           if (rtcErrors.length >= 10) return;
           const detail = { op, name: err.name, detail: err.errorDetail, state: this.signalingState };
-          if (op === 'setLocalDescription') {
-            const vocabulary = new Set(('failed to execute setlocaldescription on rtcpeerconnection set local offer answer sdp ' +
-              'session error code description failed to generate certificate fingerprint does not match identity invalid null ' +
-              'could not create channels content media section mid bundle transport unable to push down dtls role ssl ' +
-              'sctp data negotiated port already exists ice credentials have remote offer wrong state error occurred ' +
-              'in internal the requested operation transport parameters making set up is not ready transport name ' +
-              'missing mismatch channel found description order m lines setup collision signaling state or missing ' +
-              'invalid parameter no certificate was available empty invalid sctp srtp rtcp mux rtp handshake sslclient').split(' '));
-            detail.reason = (err.message.toLowerCase().match(/[a-z]+/g) ?? []).slice(0, 85)
-              .map(word => vocabulary.has(word) ? word : '?').join(' ');
-            detail.descriptions = [this.localDescription?.type, this.remoteDescription?.type];
-          }
+          if (op === 'setLocalDescription' && /fingerprint provided but no identity available/i.test(err.message))
+            detail.reason = 'missing-local-dtls-identity';
           if (op === 'setRemoteDescription' && typeof args[0]?.sdp === 'string') {
             // Only public codec identifiers/numbers, never retain SDP, ICE credentials or track IDs.
             detail.videoCodecs = args[0].sdp.split(/(?=^m=)/m).filter(s => s.startsWith('m=video ')).map(section => ({

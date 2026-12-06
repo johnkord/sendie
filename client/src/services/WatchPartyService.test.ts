@@ -122,6 +122,32 @@ describe('WatchPartyService forward receive protocol', () => {
     expect(sentMessages()).toEqual([]);
   });
 
+  it.each(['pause', 'leave'])('does not restart playback after %s during the play lookahead', async action => {
+    vi.useFakeTimers();
+    const video = document.createElement('video');
+    const play = vi.spyOn(video, 'play').mockResolvedValue();
+    vi.spyOn(video, 'pause').mockImplementation(() => {});
+    const next = document.createElement('video');
+    const playNext = vi.spyOn(next, 'play').mockResolvedValue();
+    const file = new File(['test movie'], 'movie.webm');
+    harness.openPeers = [peerId];
+    try {
+      await watchPartyService.startAsHost(file);
+      const detach = watchPartyService.attachVideoElement(video);
+      watchPartyService.hostPlay();
+      if (action === 'pause') watchPartyService.hostPause();
+      else {
+        detach();
+        watchPartyService.leave();
+        await watchPartyService.startAsHost(file);
+        watchPartyService.attachVideoElement(next);
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(play).not.toHaveBeenCalled();
+      expect(playNext).not.toHaveBeenCalled();
+    } finally { watchPartyService.leave(); vi.useRealTimers(); }
+  });
+
   async function receiveMovie() {
     watchPartyService.setAcceptIncomingMedia(async () => true);
     emit(startMessage());
