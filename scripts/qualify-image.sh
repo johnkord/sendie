@@ -21,7 +21,10 @@ for image in "$gateway" "$server"; do
         exit 1
     }
 done
-[[ -d tests/browser/node_modules/playwright-core ]] || { echo 'Run npm --prefix tests/browser ci and install the browser engines first.' >&2; exit 1; }
+npm --offline --prefix tests/browser ls --include=dev --depth=0 playwright-core >/dev/null || {
+    echo 'Install the pinned runner with npm --prefix tests/browser ci, then install its browser engines.' >&2
+    exit 1
+}
 
 umask 077
 work=$(mktemp -d)
