@@ -26,7 +26,7 @@ From a Node 24 build with OpenSSL 3.5+, explicitly verify a hostname **you opera
 node deploy/check/probe.mjs --public sendie.example.org
 ```
 
-Then run the packaged Chromium and Firefox check (`node /check/browser.mjs --public sendie.example.org` inside an image built from `deploy/check`) for trusted page load, real worker/WASM and secure WebSocket; complete [the user walkthrough](../docs/full-app-validation.md) on separate devices. A synthetic browser check cannot validate a Discord account, WAN connectivity or a mobile permission picker.
+Then run the packaged Chromium and Firefox check (`node /check/browser.mjs --public sendie.example.org` inside an image built from `deploy/check`) for trusted page load, real worker/WASM and secure WebSocket; complete [the user walkthrough](../docs/room-walkthrough.md) on separate devices. A synthetic browser check cannot validate a Discord account, WAN connectivity or a mobile permission picker.
 
 ## Migration
 

@@ -19,4 +19,6 @@ npm --prefix tests/browser run test:audit
 
 The 14 journeys cover ordinary (zero-code) admission, wrong host pin and wrong guest bearer, legacy-link rejection, allow-listed creation, three-party mesh and host loss, kick/rotation, file offers and byte-identical downloads, same-document reconnect with fresh file consent, chat, live media, watch-party sync, teardown, and missing worker/transform/WASM refusal. The driver checks that private invite material is not sent to the server or written to application logs, without recording its values. Keep debug tracing off. The separate native/worker tests are described in [browser crypto](../../client/crypto/README.md).
 
-What this does **not** test: a real Discord exchange, physical device permission pickers, all mobile devices, cross-NAT connectivity, a qualified public origin, or independent crypto certification. For a deployed site, use the [operator checks](../../deploy/README.md) followed by the [user walkthrough](../../docs/full-app-validation.md).
+What this does **not** test: a real Discord exchange, physical device permission pickers, all mobile devices, cross-NAT connectivity, a qualified public origin, or independent crypto certification. For a deployed site, use the [operator checks](../../deploy/README.md) followed by the [user walkthrough](../../docs/room-walkthrough.md).
+
+Run the optional Chromium [forwarding benchmark](../../docs/preview-measurements.md) with `node tests/browser/run.mjs --benchmark-forwarding` from the checkout root.
