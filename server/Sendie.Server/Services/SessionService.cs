@@ -17,8 +17,8 @@ public class SessionService : ISessionService, IDisposable
     private readonly ConcurrentDictionary<string, Admission> _admissions = new();
     private readonly ConcurrentDictionary<string, Session> _sessions = new();
     private readonly ConcurrentDictionary<string, List<Peer>> _sessionPeers = new();
-    private readonly ConcurrentDictionary<string, string> _roomByConnection = new();
-    private readonly ConcurrentDictionary<string, string> _connectionToUserId = new();  // ConnectionId -> UserId mapping
+    private readonly record struct Membership(string Room, string? UserId);
+    private readonly ConcurrentDictionary<string, Membership> _membershipByConnection = new();
     // Per-session set of canonicalized connection-pair tuples. Using
     // ConcurrentDictionary as a set so concurrent writers cannot corrupt
     // internal state (HashSet is not thread-safe).
@@ -271,10 +271,9 @@ public class SessionService : ISessionService, IDisposable
             if (peers.Count >= session.MaxPeers) return null;
             var isInitiator = peers.Count == 0;
             if (!isInitiator && session.IsLocked) return null;
-            if (!_roomByConnection.TryAdd(connectionId, sessionId)) return null;
+            if (!_membershipByConnection.TryAdd(connectionId, new Membership(sessionId, userId))) return null;
             peer = new Peer(connectionId, sessionId, isInitiator);
             peers.Add(peer);
-            if (!string.IsNullOrEmpty(userId)) _connectionToUserId[connectionId] = userId;
             ExtendSession(sessionId);
             ClearSessionEmpty(sessionId);
         }
@@ -315,16 +314,20 @@ public class SessionService : ISessionService, IDisposable
 
     public Peer? GetPeerByConnectionId(string connectionId)
     {
-        if (!_roomByConnection.TryGetValue(connectionId, out var room) ||
-            !_sessionPeers.TryGetValue(room, out var peers)) return null;
+        if (!_membershipByConnection.TryGetValue(connectionId, out var membership) ||
+            !_sessionPeers.TryGetValue(membership.Room, out var peers)) return null;
 
         // The index locates the roster. Only current membership under its lock authorizes a peer.
         lock (peers)
         {
-            if (!_sessions.TryGetValue(room, out var session)) return null;
+            if (!_sessions.TryGetValue(membership.Room, out var session)) return null;
             var now = UtcNow;
             if (GetEffectiveAbsoluteMax(session) <= now ||
-                (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now)) return null;
+                (session.ConnectedPeerPairs == 0 && session.ExpiresAt < now))
+            {
+                RemoveSession(membership.Room);
+                return null;
+            }
             foreach (var peer in peers)
                 if (peer.ConnectionId == connectionId) return peer;
         }
@@ -465,8 +468,8 @@ public class SessionService : ISessionService, IDisposable
     // Called under the owning roster lock, before another room may claim the connection.
     private void ReleaseConnection(string room, string connectionId)
     {
-        _connectionToUserId.TryRemove(connectionId, out _);
-        _roomByConnection.TryRemove(new KeyValuePair<string, string>(connectionId, room));
+        if (_membershipByConnection.TryGetValue(connectionId, out var membership) && membership.Room == room)
+            _membershipByConnection.TryRemove(new KeyValuePair<string, Membership>(connectionId, membership));
     }
 
     private void RemoveSession(string id)
@@ -589,7 +592,8 @@ public class SessionService : ISessionService, IDisposable
             {
                 foreach (var peer in peers)
                 {
-                    if (_connectionToUserId.TryGetValue(peer.ConnectionId, out var userId) && userId == creatorUserId)
+                    if (_membershipByConnection.TryGetValue(peer.ConnectionId, out var member) &&
+                        member.Room == sessionId && member.UserId == creatorUserId)
                     {
                         return peer.ConnectionId;
                     }

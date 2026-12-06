@@ -49,3 +49,15 @@ The recheck traced delayed signaling callbacks to their admission attempt in the
 The browser room maintainer added [regressions](../client/src/services/roomSession.test.ts) for a multi-file selection and pending unlock across interruption or leave, and for a relock before an older unlock settles. The watch-party maintainer bound pending movie selection to the transport lifetime and delayed the recipient’s ready count and acknowledgment until its current player has data for the accepted movie. The [watch-party regression](../client/src/services/WatchPartyService.test.ts) checks that file assembly alone sends no player-ready reply and that subsequent player events produce only one.
 
 **Disposition.** The independent recheck passed 77 focused client cases in nine suites, 32 server and hub cases, and all 13 offline signing and promotion cases. The review findings above have been addressed. No high-impact finding remains open from this review. Physical phone/network trials, a live promotion and an independent human cryptographic assessment remain outside this evidence.
+
+## Follow-up review of PR 49
+
+A second review found five user-visible failures on the first PR revision. The corrections use the existing v3 messages.
+
+| Transition | Correction | Regression evidence |
+| --- | --- | --- |
+| A follower accepts a movie, then its decoder fails or it leaves before decoding | The follower settles the pending player acknowledgment once for the sender, session and movie. A decline releases the other viewers. | [Player tests](../client/src/services/WatchPartyService.test.ts) cover late events. The [watch-unplayable journey](../tests/browser/scenarios/journeys.mjs) exercises two viewers accepting the same movie, one local decoder failure, successful playback and continued room chat. |
+| A connection leaves after its room expires | Indexed lookup expires the roster under its lock. Room and account ownership are removed together, so the connection can immediately join another room. | [Hub test](../server/Sendie.Server.Tests/Hubs/SignalingHubTests.cs) advances the clock, leaves, rejoins with the same connection and checks the new host can still moderate after delayed cleanup. |
+| Host signaling is interrupted during a kick | The host sees an unconfirmed outcome and a route to create a fresh room. New admissions stay paused even after rejoin or a late kick reply. | [Room lifecycle tests](../client/src/services/roomSession.test.ts) exercise late success and failure. |
+| The server refuses admission | A refused guest sees a disabled file picker. An admitted host waiting alone can queue a file. | Browser journeys `admission` and `mesh` check the actual file input. |
+| Sending becomes host-only or the original host leaves | Confirmed guests see an available chat/receive action. Reported host absence takes precedence over remaining peer rows. | [Status tests](../client/src/services/roomStatus.test.ts) and the three-browser `mesh` journey cover both transitions. |

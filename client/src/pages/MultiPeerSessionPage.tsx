@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useAppStore } from '../stores/appStore';
 import { signalingService, multiPeerWebRTCService, multiPeerFileTransferService } from '../services';
 import { observedRoomStage } from '../services/roomStatus';
-import { enterRoom } from '../services/roomSession';
+import { enterRoom, type RemovalState } from '../services/roomSession';
 import { 
   FileDropZone, 
   FileQueue,
@@ -22,6 +22,12 @@ import {
   Footer 
 } from '../components';
 import { invitePath, type RoomInvite } from '../services/roomInvite';
+
+const removalMessages: Record<NonNullable<RemovalState>, string> = {
+  pending: 'Removing the guest. New admissions are paused until the invite rotates.',
+  delayed: 'Still waiting for the removal. New admissions are paused.',
+  unconfirmed: 'Guest removal could not be confirmed. New admissions are paused for this room.',
+};
 
 export default function MultiPeerSessionPage({ initialInvite }: { initialInvite: RoomInvite }) {
   const { sessionId } = useParams<{ sessionId: string }>();
@@ -43,13 +49,13 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
   } = useAppStore();
 
   const [invite, setInvite] = useState<RoomInvite | null>(initialInvite);
-  const [rotationNotice, setRotationNotice] = useState('');
+  const [removalState, setRemovalState] = useState<RemovalState>(null);
   const room = useRef<ReturnType<typeof enterRoom> | null>(null);
   // The route keys visits by room and host pin. Rerenders may parse a fresh invite object.
   const entryInvite = useRef(initialInvite);
   useEffect(() => {
     if (!sessionId) return;
-    const visit = enterRoom(sessionId, entryInvite.current, { setInvite, setRotationNotice,
+    const visit = enterRoom(sessionId, entryInvite.current, { setInvite, setRemovalState,
       onKicked: () => navigate('/', { state: { kicked: true } }) });
     room.current = visit;
     return () => { room.current = null; visit.dispose(); };
@@ -129,7 +135,7 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
     && allOpenChannelsVerified
     && !hostOnlyRestricted;
   // Allow queueing files when alone in session (but not if host-only restricted)
-  const canQueueFiles = !canSendFiles && peers.size === 0 && !hostOnlyRestricted;
+  const canQueueFiles = connection.status === 'waiting-for-peer' && peers.size === 0 && !hostOnlyRestricted;
 
   return (
     <div className="min-h-screen p-4 md:p-6 relative">
@@ -250,8 +256,14 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
             )}
 
             {/* Session link: only while still seeking peers. */}
-            {rotationNotice && <p role="status" className="text-sm text-amber-300">{rotationNotice}</p>}
-            {!rotationNotice && (connection.status === 'waiting-for-peer' || peers.size < connection.maxPeers - 1) && sessionId && invite && !connection.isLocked && connection.status !== 'error' && (
+            {removalState && (
+              <div className="space-y-2 text-sm text-amber-300">
+                <p role="status">{removalMessages[removalState]}</p>
+                {removalState !== 'pending' && <button type="button" onClick={handleLeaveSession}
+                  className="text-purple-300 underline">Return home to create a new room</button>}
+              </div>
+            )}
+            {!removalState && (connection.status === 'waiting-for-peer' || peers.size < connection.maxPeers - 1) && sessionId && invite && !connection.isLocked && connection.status !== 'error' && (
               <SessionLink shareUrl={window.location.origin + invitePath(sessionId, invite)} />
             )}
 
@@ -260,7 +272,7 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
                 peers={peers}
                 localFriendlyName={connection.localFriendlyName}
                 onRemovePeer={handleDisconnectPeer}
-                onKickPeer={connection.isHost && !rotationNotice ? handleKickPeer : undefined}
+                onKickPeer={connection.isHost && !removalState ? handleKickPeer : undefined}
                 isHost={connection.isHost}
                 hostConnectionId={connection.hostConnectionId}
               />
@@ -334,7 +346,8 @@ export default function MultiPeerSessionPage({ initialInvite }: { initialInvite:
                 <FileDropZone
                   onFilesSelected={handleFilesSelected}
                   disabled={!canSendFiles && !canQueueFiles}
-                  disabledMessage={hostOnlyRestricted ? 'Only the host can send files in this session' : undefined}
+                  disabledMessage={connection.status === 'error' ? 'File selection is unavailable in this room.'
+                    : hostOnlyRestricted ? 'Only the host can send files in this session' : undefined}
                   variant={transfers.length === 0 ? 'hero' : 'compact'}
                 />
 

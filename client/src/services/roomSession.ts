@@ -14,9 +14,11 @@ import { diffPeerRoster } from './roomReconciliation';
 import { forgetHost, hostIdentity, invitePath, type RoomInvite } from './roomInvite';
 import { createRoomCredential, type RoomCredential } from './roomCredential';
 
+export type RemovalState = 'pending' | 'delayed' | 'unconfirmed' | null;
+
 interface RoomView {
   setInvite(invite: RoomInvite | null): void;
-  setRotationNotice(message: string): void;
+  setRemovalState(state: RemovalState): void;
   onKicked(): void;
 }
 
@@ -27,13 +29,21 @@ function admissionGate() {
 }
 
 /** One visit owns all room subscriptions, the peer credential and outstanding join attempts. */
-export function enterRoom(sessionId: string, initialInvite: RoomInvite, { setInvite, setRotationNotice, onKicked }: RoomView) {
+export function enterRoom(sessionId: string, initialInvite: RoomInvite, { setInvite, setRemovalState, onKicked }: RoomView) {
   let invite = initialInvite;
   let identityForVisit: RoomCredential | null = null;
   let guestIdentity: RoomCredential | null = null;
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   const previousBroadcasts = new Set<string>();
   let gate = admissionGate();
+  let removal: RemovalState = null;
+  function updateRemoval(state: RemovalState) {
+    removal = state;
+    setRemovalState(state);
+  }
+  function interruptRemoval() {
+    if (removal === 'pending' || removal === 'delayed') updateRemoval('unconfirmed');
+  }
   let lockRequest = 0;
   let disposed = false;
   const active = () => !disposed;
@@ -256,6 +266,7 @@ export function enterRoom(sessionId: string, initialInvite: RoomInvite, { setInv
 
   const handleSignalingReconnecting = (error: Error | null) => {
     console.warn('Signaling connection interrupted:', error);
+    interruptRemoval();
     gate.release();
     gate = admissionGate();
     multiPeerFileTransferService.interruptTransfers();
@@ -326,6 +337,7 @@ export function enterRoom(sessionId: string, initialInvite: RoomInvite, { setInv
 
   const handleSignalingClosed = (error: Error | null) => {
     console.error('Signaling connection closed:', error);
+    interruptRemoval();
     leave();
     setConnection({
       status: 'error',
@@ -333,20 +345,21 @@ export function enterRoom(sessionId: string, initialInvite: RoomInvite, { setInv
     });
   };
   const handleKickPeer = async (peerId: string) => {
+    if (!active() || removal) return;
     const attempt = gate;
-    setRotationNotice('Removing the guest. New admissions are paused until the invite rotates.');
+    updateRemoval('pending');
     const timer = setTimeout(() => {
       if (active() && gate === attempt)
-        setRotationNotice('Still waiting for the removal. New admissions are paused; create a new room if the connection does not recover.');
+        updateRemoval('delayed');
     }, 10000);
     try {
       const complete = multiPeerWebRTCService.beginKick(peerId);
       const admission = await signalingService.kickPeer(peerId);
       if (!active() || gate !== attempt) return;
       complete(admission);
-      setRotationNotice('');
-    } catch (error) {
-      if (active() && gate === attempt) setRotationNotice(`Revocation could not be confirmed. Create a new room. ${error instanceof Error ? error.message : ''}`);
+      updateRemoval(null);
+    } catch {
+      if (active() && gate === attempt) updateRemoval('unconfirmed');
     } finally { clearTimeout(timer); }
   };
 

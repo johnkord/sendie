@@ -453,9 +453,9 @@ function WatchPartyPlayer({ state, peers, onLeave }: PlayerProps) {
     }
   };
 
-  // Render readiness summary: ready / total accepted (excluding idle).
-  const readyCount = Array.from(peers.values()).filter((p) => p.state === 'ready').length;
-  const totalCount = peers.size;
+  const viewers = Array.from(peers.values()).filter(peer => !state.forwardDeclined.has(peer.peerId));
+  const readyCount = viewers.filter(peer => peer.state === 'ready').length;
+  const totalCount = viewers.length;
 
   return (
     <div className="space-y-2">

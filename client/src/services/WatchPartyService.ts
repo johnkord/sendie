@@ -515,8 +515,10 @@ class WatchPartyService {
         sessionId: this.state.sessionId,
       } satisfies DataChannelMessage));
     }
-    const incomingPeerId = this.receiveFromPeerId ?? this.receiveOfferPeerId;
-    const incomingSessionId = this.state.sessionId ?? this.receiveOfferSessionId;
+    const pending = this.pendingPlayerReady;
+    this.pendingPlayerReady = null;
+    const incomingPeerId = pending?.peerId ?? this.receiveFromPeerId ?? this.receiveOfferPeerId;
+    const incomingSessionId = pending?.sessionId ?? this.receiveOfferSessionId ?? this.state.sessionId;
     if (incomingPeerId && incomingSessionId) {
       this.sendForwardDecline(incomingPeerId, incomingSessionId);
     }
@@ -532,17 +534,10 @@ class WatchPartyService {
     this.forwardSourceFile = null;
     const activeWritable = this.receiveOpfsWritable;
     const activeOpfsName = this.receiveOpfsName;
-    this.pendingPlayerReady = null;
-    const receivedOpfsName = this.receivedOpfsName;
     this.resetIncomingForwardFields();
     activeWritable?.abort().catch(() => {});
     void this.discardOpfsEntry(activeOpfsName);
-    void this.discardOpfsEntry(receivedOpfsName);
-    this.receivedOpfsName = null;
-    if (this.receivedBlobUrl) {
-      URL.revokeObjectURL(this.receivedBlobUrl);
-      this.receivedBlobUrl = null;
-    }
+    this.releaseReceivedMovie();
     this.stopHeartbeat();
     this.stopStaleWatchdog();
     if (this.driftLoopCancel) { this.driftLoopCancel(); this.driftLoopCancel = null; }
@@ -654,10 +649,22 @@ class WatchPartyService {
     // and the drift loop has to wait for its hard threshold to fire.
     // Doing the sync once here, deterministically, makes startup
     // crisp.
+    const ready = this.pendingPlayerReady;
+    const currentMovie = (url: string) => ready && this.pendingPlayerReady === ready && el === this.videoEl &&
+      url === ready.url && this.state.sessionId === ready.sessionId && this.state.hostPeerId === ready.peerId;
+    const onDecoderError = () => {
+      // A failed source selection can leave currentSrc empty.
+      if (!ready || !currentMovie(el.currentSrc || el.src) || !el.error) return;
+      this.pendingPlayerReady = null;
+      this.sendForwardDecline(ready.peerId, ready.sessionId);
+      this.releaseReceivedMovie();
+      this.state = { ...this.state, localFile: null, playbackUrl: null };
+      this.broadcastPeerState();
+      this.surfaceError('This browser could not play the forwarded movie.');
+    };
     const initialSync = () => {
-      const ready = this.pendingPlayerReady;
-      if (ready && el === this.videoEl && el.currentSrc === ready.url && el.readyState >= 2 &&
-          this.state.sessionId === ready.sessionId && this.state.hostPeerId === ready.peerId) {
+      if (this.videoEl !== el || el.error || (ready && this.state.playbackUrl !== ready.url)) return;
+      if (ready && currentMovie(el.currentSrc) && el.readyState >= 2) {
         this.pendingPlayerReady = null;
         this.broadcastPeerState();
         multiPeerWebRTCService.sendTo(ready.peerId, JSON.stringify({
@@ -687,6 +694,8 @@ class WatchPartyService {
     };
     el.addEventListener('canplay', initialSync, { once: true });
     el.addEventListener('loadeddata', initialSync, { once: true });
+    el.addEventListener('error', onDecoderError);
+    if (el.error) onDecoderError();
     // The events above fire when the source is loaded enough to play.
     // If our listener attaches AFTER the browser has already loaded
     // the source (very fast Blob URL on a remount), readyState is
@@ -698,8 +707,9 @@ class WatchPartyService {
     return () => {
       el.removeEventListener('canplay', initialSync);
       el.removeEventListener('loadeddata', initialSync);
+      el.removeEventListener('error', onDecoderError);
       stop();
-      this.videoEl = null;
+      if (this.videoEl === el) this.videoEl = null;
     };
   }
 
@@ -1306,7 +1316,7 @@ class WatchPartyService {
     peerId: string,
     msg: Extract<DataChannelMessage, { type: 'wp-file-decline' }>,
   ): void {
-    if (msg.sessionId !== this.state.sessionId) return;
+    if (this.state.role !== 'host' || msg.sessionId !== this.state.sessionId) return;
     this.resolveForwardDecision(peerId, false);
     const cancel = this.forwardCancelByPeer.get(peerId);
     this.forwardCancelByPeer.delete(peerId);
@@ -1321,8 +1331,9 @@ class WatchPartyService {
     msg: Extract<DataChannelMessage, { type: 'wp-file-ready' }>,
   ): void {
     if (this.state.role !== 'host' || msg.sessionId !== this.state.sessionId) return;
+    const progress = this.state.forwardProgress.get(peerId);
+    if (progress === undefined || progress === 1) return;
     this.state.forwardProgress.set(peerId, 1);
-    this.state.forwardDeclined.delete(peerId);
     this.emitState();
     const hostPosition = this.videoEl?.currentTime ?? 0;
     if (hostPosition > 5 && this.videoEl && !this.videoEl.paused) {
@@ -1569,8 +1580,7 @@ class WatchPartyService {
     }
 
     const file = new File([source], this.receiveFileName, { type: baseType });
-    if (this.receivedBlobUrl) URL.revokeObjectURL(this.receivedBlobUrl);
-    if (this.receivedOpfsName) void this.discardOpfsEntry(this.receivedOpfsName);
+    this.releaseReceivedMovie();
     this.receivedBlobUrl = URL.createObjectURL(file);
     this.receivedOpfsName = this.receiveOpfsName;
     this.resetIncomingForwardFields();
@@ -1656,6 +1666,13 @@ class WatchPartyService {
     };
     this.emitState();
     this.events.onError?.(new Error(reason));
+  }
+
+  private releaseReceivedMovie(): void {
+    if (this.receivedBlobUrl) URL.revokeObjectURL(this.receivedBlobUrl);
+    void this.discardOpfsEntry(this.receivedOpfsName);
+    this.receivedBlobUrl = null;
+    this.receivedOpfsName = null;
   }
 
   private resetIncomingForwardFields(): void {

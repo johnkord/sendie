@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHostInvite } from './roomInvite';
 import { enterRoom } from './roomSession';
 import { multiPeerFileTransferService, multiPeerWebRTCService, signalingService } from './index';
 import type { SignalingEvents } from './SignalingService';
@@ -21,9 +22,39 @@ describe('room actions across interruption and disposal', () => {
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+  it.each(['success', 'failure'] as const)('keeps an interrupted removal terminal after a late %s', async outcome => {
+    const invite = await createHostInvite('test-room', 'a'.repeat(22));
+    vi.mocked(signalingService.getLocalConnectionId).mockReturnValue('host');
+    vi.mocked(signalingService.joinSession).mockResolvedValue({ protocolVersion: 3, success: true, isHost: true,
+      isInitiator: true, existingPeers: [], hostConnectionId: 'host', maxPeers: 10, isLocked: false,
+      isHostOnlySending: false, absoluteExpiresAt: new Date(Date.now() + 3600000).toISOString() });
+    const handlers = vi.spyOn(signalingService, 'on');
+    const setRemovalState = vi.fn(), setInvite = vi.fn();
+    const room = enterRoom('test-room', invite, { setInvite, setRemovalState, onKicked: vi.fn() });
+    try {
+      await vi.waitFor(() => expect(useAppStore.getState().connection.isHost).toBe(true));
+      let finish = () => {};
+      vi.spyOn(signalingService, 'kickPeer').mockImplementation(() => new Promise((resolve, reject) => {
+        finish = () => outcome === 'success' ? resolve('b'.repeat(22)) : reject(new Error('Connection closed'));
+      }));
+      const removing = room.kick('departing-guest');
+      const interrupt = handlers.mock.calls.find(([name]) => name === 'onReconnecting')![1] as SignalingEvents['onReconnecting'];
+      const rejoin = handlers.mock.calls.find(([name]) => name === 'onReconnected')![1] as SignalingEvents['onReconnected'];
+      interrupt(null);
+      rejoin('host');
+      await vi.waitFor(() => expect(useAppStore.getState().connection.status).toBe('waiting-for-peer'));
+      expect(setRemovalState).toHaveBeenLastCalledWith('unconfirmed');
+      finish();
+      await removing;
+      expect(setRemovalState).toHaveBeenLastCalledWith('unconfirmed');
+      expect(setInvite).not.toHaveBeenCalled();
+      expect(() => multiPeerWebRTCService.beginKick('another-guest')).toThrow(/pending/);
+    } finally { room.leave(); }
+  });
+
   it('keeps a newer host lock when the previous unlock finishes late', async () => {
     const room = enterRoom('test-room', { admission: 'a', bearer: 'b', hostPin: 'c' },
-      { setInvite: vi.fn(), onKicked: vi.fn(), setRotationNotice: vi.fn() });
+      { setInvite: vi.fn(), onKicked: vi.fn(), setRemovalState: vi.fn() });
     try {
       await vi.waitFor(() => expect(useAppStore.getState().connection.isLocked).toBe(true));
       let finishUnlock = () => {};
@@ -44,7 +75,7 @@ describe('room actions across interruption and disposal', () => {
   it.each(['interrupt', 'leave'] as const)('discards late file selections and unlock replies on %s', async transition => {
     const handlers = vi.spyOn(signalingService, 'on');
     const room = enterRoom('test-room', { admission: 'a', bearer: 'b', hostPin: 'c' },
-      { setInvite: vi.fn(), onKicked: vi.fn(), setRotationNotice: vi.fn() });
+      { setInvite: vi.fn(), onKicked: vi.fn(), setRemovalState: vi.fn() });
     try {
       await vi.waitFor(() => expect(useAppStore.getState().connection.status).toBe('waiting-for-peer'));
       useAppStore.getState().setBroadcastMode(true);
