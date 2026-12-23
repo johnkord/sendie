@@ -10,6 +10,6 @@
     "test:audit": "node --test scenarios/admission.test.mjs"
   },
   "devDependencies": {
-    "playwright-core": "1.65.2"
+    "playwright-core": "1.66.1"
   }
 }
